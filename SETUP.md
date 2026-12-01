@@ -8,16 +8,17 @@ This is a fork of [steamac](https://github.com/fxgl/steamac). It is not affiliat
 VRChat or the DXMT authors. VRChat does not support virtual machines or emulation; use is at your own risk, and
 enforcement is the game publisher's decision.
 
-Status: only one machine (M2 MacBook Air, 16 GB, macOS 27.0) has been verified. VRChat is verified in game on both
-graphics paths; Mini Royale's EAC launcher also reaches `301` (not played further). Results differ game by game.
-VR is experimental and off by default ([docs/vr.md](docs/vr.md)).
+Status: tested on a MacBook Pro (M4 Pro, 24 GB, macOS 27.2.1); the earlier verification, and the numbers in this
+guide, are from an M2 MacBook Air (16 GB, macOS 27.0). VRChat is verified in game on both graphics paths; Mini Royale's
+EAC launcher also reaches `301` (not played further). Results differ game by game. VR is experimental and off by
+default ([docs/vr.md](docs/vr.md)).
 
 ## Requirements
 
 | you need | notes |
 |---|---|
-| an Apple silicon Mac | verified on an M2 MacBook Air, 16 GB; other Macs are untested |
-| macOS 15 or newer | the faster Vulkan driver (KosmicKrisp) needs macOS 26; macOS 15 uses MoltenVK. The DXMT path's host library is built for macOS 15.5 or newer. Verified on macOS 27.0 |
+| an Apple silicon Mac | tested on a MacBook Pro, M4 Pro, 24 GB, macOS 27.2.1; earlier verification on an M2 MacBook Air, 16 GB; other Macs are untested |
+| macOS 15 or newer | the faster Vulkan driver (KosmicKrisp) needs macOS 26; macOS 15 uses MoltenVK. The DXMT path's host library is built for macOS 15.5 or newer. Verified on macOS 27.0 and 27.2.1 |
 | memory | 16 GB minimum; less is not supported. Automatic VM RAM is half of the Mac's RAM (4-16 GiB), with at least 3 GiB or a quarter of the RAM kept for macOS; on a 16 GiB Mac that is 8 GiB VM + 4 GiB graphics + 4 GiB reserve |
 | free disk space | we recommend about 20 GB free on the Mac for the SteamOS disk and its download cache, plus room for the games themselves (our estimate; it may vary). Measured: creating the disk needs about 14 GB on its volume (about 9 GB afterwards, plus about 6 GB of download cache that is deleted on success). Choose the home size at creation; Grow Disk enlarges it later |
 | a Steam account | games are installed and run inside SteamOS |

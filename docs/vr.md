@@ -5,7 +5,8 @@ server; the headset runs the stock **WiVRn v26.11** client (or Virtual Desktop, 
 through a patched Proton `vrclient_x64`, and its eye images go over the DXMT path to the Mac, where they are encoded
 with VideoToolbox and streamed.
 
-**Status:** experimental, off by default, on this branch only. Verified on one Mac (M2 MacBook Air, 16 GB, macOS 27)
+**Status:** experimental, off by default, on this branch only. Current testing is on a MacBook Pro (M4 Pro, 24 GB,
+macOS 27.2.1). Verified on an M2 MacBook Air (16 GB, macOS 27)
 with a Meta Quest 3 over Wi-Fi: VRChat passes EAC (`301`), enters a world in VR, head tracking is world-locked, the
 controllers and hand menu work, game audio plays in the headset (2026-10-17). The reconnect behaviour below was
 verified with a synthetic Quest 3 client in the VM, not yet with the headset.

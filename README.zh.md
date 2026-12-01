@@ -24,15 +24,15 @@ Epic Games、VRChat 及 DXMT 作者均无关联。
 请以 pull request 的形式提交到 [StonkGuy/FEX](https://github.com/StonkGuy/FEX) 当前的 `eac-<release>` 分支，并在其
 `eac-tests/` 中附带测试。
 
-状态：仅在一台 Mac（M2、16 GB）上验证过。VRChat 在两条图形路径上都通过 EAC 并进入世界。默认使用 Vulkan 路径；DXMT
-需在设置中开启。在这台 Mac 上实测：VRChat 在 Vulkan 上约 29-44 fps，在 DXMT 上约 76-78 fps（单次测试，见
-[docs/eac-performance.md](docs/eac-performance.md)）。
+状态：已在 MacBook Pro（M4 Pro、24 GB、macOS 27.2.1）上测试。VRChat 在两条图形路径上都通过 EAC 并进入世界。默认使用
+Vulkan 路径；DXMT 需在设置中开启。在一台 M2 MacBook Air（16 GB、macOS 27.0）上实测：VRChat 在 Vulkan 上约 29-44 fps，
+在 DXMT 上约 76-78 fps（单次测试，见 [docs/eac-performance.md](docs/eac-performance.md)）。
 
 ## 要求
 
 | 需要 | 说明 |
 |---|---|
-| Apple Silicon Mac | 已在 M2 MacBook Air（16 GB、macOS 27.0）上验证；其他 Mac 未测试 |
+| Apple Silicon Mac | 已在 MacBook Pro（M4 Pro、24 GB、macOS 27.2.1）上测试；此前在 M2 MacBook Air（16 GB、macOS 27.0）上验证；其他 Mac 未测试 |
 | macOS 15 或更新 | KosmicKrisp（更快的 Vulkan 驱动）需要 macOS 26。DXMT 路径的主机端库按 macOS 15.5 或更新构建 |
 | 可用磁盘空间 | 建议 Mac 上约有 20 GB 可用空间，用于 SteamOS 磁盘及其下载缓存，另加游戏本身所需的空间（这是我们的估计，实际可能不同）。实测：创建磁盘期间其所在卷约需 14 GB，之后约 9 GB。home 大小在创建时选择，之后可用“扩展磁盘…”扩大 |
 | 内存 | 至少 16 GB，更少不受支持。虚拟机内存自动取 Mac 内存的一半（4-16 GiB） |
@@ -120,7 +120,7 @@ EAC 在 SteamOS 内由 Valve 的 FEX 模拟器运行。本分支打过补丁的 
 
 ## 限制
 
-- 仅验证了一台机器（M2、16 GB、macOS 27.0）。VRChat 已在两条路径上于游戏中验证；Mini Royale 的 EAC 启动器可达到 `301`（未继续游玩）。其他游戏未测试，结果因游戏而异。
+- 已测试两台机器（MacBook Pro，M4 Pro、24 GB、macOS 27.2.1；M2 MacBook Air，16 GB、macOS 27.0）。VRChat 已在两条路径上于游戏中验证；Mini Royale 的 EAC 启动器可达到 `301`（未继续游玩）。其他游戏未测试，结果因游戏而异。
 - 16 GB 的 Mac：重型游戏可能超出可用内存。Unigine Superposition（720p，Low）在两条路径上、虚拟机 8 GiB 时，应用内存都超过了 14 GB。
 - VR（通过 WiVRn 连接 Meta Quest 3）为实验性功能，默认关闭：见 [docs/vr.md](docs/vr.md)。
 - DXMT：Direct3D 11/10。其 Direct3D 12 受限（功能级别 11_1，仅 DXBC，无 DXIL，无光线追踪；ExecuteIndirect 会使 GPU 停顿）；Direct3D 12 游戏请用 *Vulkan*。

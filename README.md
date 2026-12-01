@@ -24,15 +24,16 @@ current `eac-<release>` branch, with a test in its `eac-tests/`.
 The EAC client is the stock one from the Proton EasyAntiCheat Runtime. Nothing fakes, replays or short-circuits its
 result. Not affiliated with FX GAMES, Valve, Epic Games, VRChat or the DXMT authors.
 
-Status: verified on one Mac (M2, 16 GB). VRChat passes EAC and enters a world on both graphics paths. The default is
-the Vulkan path; DXMT is a setting you turn on. Measured on that Mac: VRChat about 29-44 fps on Vulkan and 76-78 fps on
-DXMT (single runs, see [docs/eac-performance.md](docs/eac-performance.md)).
+Status: tested on a MacBook Pro (M4 Pro, 24 GB, macOS 27.2.1). VRChat passes EAC and enters a world on both graphics
+paths. The default is the Vulkan path; DXMT is a setting you turn on. Measured on an M2 MacBook Air (16 GB, macOS 27.0):
+VRChat about 29-44 fps on Vulkan and 76-78 fps on DXMT (single runs, see
+[docs/eac-performance.md](docs/eac-performance.md)).
 
 ## Requirements
 
 | you need | notes |
 |---|---|
-| an Apple silicon Mac | verified on an M2 MacBook Air, 16 GB, macOS 27.0; other Macs are untested |
+| an Apple silicon Mac | tested on a MacBook Pro, M4 Pro, 24 GB, macOS 27.2.1; earlier verification on an M2 MacBook Air, 16 GB, macOS 27.0; other Macs are untested |
 | macOS 15 or newer | KosmicKrisp (the faster Vulkan driver) needs macOS 26. The DXMT path's host library is built for macOS 15.5 or newer |
 | free disk space | we recommend about 20 GB free on the Mac for the SteamOS disk and its download cache, plus room for the games themselves (our estimate; it may vary). Measured: about 14 GB on the disk's volume while the disk is created, about 9 GB afterwards. The home size is chosen at creation and can be enlarged later with Grow Disk |
 | memory | 16 GB minimum; less is not supported. Automatic VM RAM is half of the Mac's RAM (4-16 GiB) |
@@ -140,8 +141,9 @@ whose peak needs more than the VM and the Mac have (see *Limits*).
 
 ## Limits
 
-- One machine verified (M2, 16 GB, macOS 27.0). VRChat is verified in game on both paths; Mini Royale's EAC launcher
-  reaches `301` (not played further). Other titles are untested and results differ game by game.
+- Two Macs tested (MacBook Pro, M4 Pro, 24 GB, macOS 27.2.1; M2 MacBook Air, 16 GB, macOS 27.0). VRChat is verified
+  in game on both paths; Mini Royale's EAC launcher reaches `301` (not played further). Other titles are untested and
+  results differ game by game.
 - 16 GB Macs: heavy titles can exceed the memory available. Unigine Superposition (720p, Low) went past 14 GB of app
   memory on both paths with an 8 GiB VM.
 - VR (Meta Quest 3 over WiVRn or Virtual Desktop) is experimental and off by default: see [docs/vr.md](docs/vr.md).
