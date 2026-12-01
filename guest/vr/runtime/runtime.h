@@ -13,8 +13,26 @@
 #include "transport.h"
 
 namespace svr {
-// OpenVR tracked device indices this runtime exposes
-enum : vr::TrackedDeviceIndex_t { kHmd = 0, kLeft = 1, kRight = 2, kDeviceCount = 3 };
+// OpenVR tracked device indices this runtime exposes. A hand has two devices, as VRChat asks of streaming drivers
+// (creators.vrchat.com/platforms/pc/steamvr-drivers): the controller, and the tracked hand itself (optical hand
+// tracking, a full skeleton). Exactly one of them is connected while the headset is: the one that is the hand's input.
+// The body's trackers follow: one device per body part, its index kFirstTracker + the part's svr_body_part (a device
+// is connected while the body tracking lists that part, the way SteamVR keeps a tracker while it is worn).
+enum : vr::TrackedDeviceIndex_t {
+  kHmd = 0,
+  kLeft = 1,
+  kRight = 2,
+  kLeftHand = 3,
+  kRightHand = 4,
+  kFirstTracker = 5,
+  kDeviceCount = kFirstTracker + SVR_BODY_PARTS
+};
+
+// a body part's SteamVR names: the Vive tracker type suffix ("waist" -> vive_tracker_waist), the tracker role that
+// SteamVR keeps in its settings ("TrackerRole_Waist") and a readable name
+const char *body_part_vive_role(int part);
+const char *body_part_role_hint(int part);
+const char *body_part_name(int part);
 
 int64_t now_ns();  // guest CLOCK_MONOTONIC
 
@@ -44,6 +62,7 @@ class Runtime {
   svr_pose pose_at(int dev, int64_t guest_t) const;
   // OpenVR device pose (device index) predicted `seconds_from_now`, or for the current frame
   vr::TrackedDevicePose_t device_pose(vr::TrackedDeviceIndex_t i, float seconds_from_now) const;
+  vr::TrackedDevicePose_t device_pose_at(vr::TrackedDeviceIndex_t i, int64_t guest_t) const;
   vr::TrackedDevicePose_t device_frame_pose(vr::TrackedDeviceIndex_t i) const;
   bool device_connected(vr::TrackedDeviceIndex_t i) const;
   int64_t last_vsync_guest() const;
@@ -58,9 +77,22 @@ class Runtime {
   PoseStats &pose_stats() { return pose_stats_; }
   void note_render_head(const vr::TrackedDevicePose_t &p);
 
-  // input snapshot (the frame's)
+  // input snapshot (the frame's); 0 for a hand whose input is the tracked hand (its controller is put down)
   float input(int hand, int id) const;
   uint32_t profile() const;
+
+  // --- hand tracking (SVR_HANDS) ---
+  // the tracked hand, not the controller, is this hand's input
+  bool hand_active(int hand) const;
+  // the device that is this hand's input now: kLeft/kRight or kLeftHand/kRightHand
+  vr::TrackedDeviceIndex_t hand_device(int hand) const;
+  // the newest tracked joints of an active hand (relative to its grip pose); false while the hand is not seen
+  bool hand_joints(int hand, svr_hand *out) const;
+
+  // --- body tracking (SVR_BODY) ---
+  // the newest sample of a body part that the body tracking lists (part: enum svr_body_part); false for a part the
+  // headset does not track (the device is not connected then)
+  bool body_tracker(int part, svr_body_tracker *out) const;
 
   // --- submit ---
   // array_index: SubmitWithArrayIndex's explicit slice, or ~0u (Submit: use metadata slice for arrays).
@@ -81,6 +113,15 @@ class Runtime {
  private:
   Runtime() = default;
   bool fetch(svr_frame_rep *out);
+  void fetch_hands();
+  void fetch_body();
+  bool hand_active_locked(int hand) const;
+  bool hand_valid_locked(int hand) const;
+  // the body part a tracker device stands for (-1: not a tracker device), and its pose at a time
+  static int tracker_part(vr::TrackedDeviceIndex_t i);
+  bool body_valid_locked(int part) const;
+  vr::TrackedDevicePose_t tracker_pose_locked(int part) const;
+  vr::TrackedDevicePose_t hand_pose_validity(vr::TrackedDeviceIndex_t i, vr::TrackedDevicePose_t t) const;
   void flush_submit_locked();
   int64_t host_to_guest(int64_t host_t) const { return host_t + clock_offset_; }
 
@@ -108,5 +149,12 @@ class Runtime {
   bool pending_valid_ = false;
   std::deque<vr::VREvent_t> events_;
   bool connected_[kDeviceCount] = {};
+  svr_hands_rep hands_{};          // newest SVR_HANDS reply
+  int64_t hands_fetched_ = 0;      // guest time of the last SVR_HANDS request
+  bool hands_unsupported_ = false; // the host answered SVR_HANDS with an error: never asked again
+  bool hand_logged_[2] = {};       // the last logged hand_active per hand
+  svr_body_rep body_{};            // newest SVR_BODY reply
+  int64_t body_fetched_ = 0;       // guest time of the last SVR_BODY request
+  bool body_unsupported_ = false;  // the host answered SVR_BODY with an error: never asked again
 };
 }  // namespace svr

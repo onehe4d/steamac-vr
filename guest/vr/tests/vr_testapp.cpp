@@ -209,13 +209,15 @@ int main(int argc, char **argv) {
   }
   std::string runtime = argv[1], data = argv[2];
   int frames = 150;
-  bool index = false, title = false, standby = false;
+  bool index = false, title = false, standby = false, hands = false, body = false;
   int divisor = 1;  // the host pacer releases every Nth frame (vr-fakehost --pacer N)
   for (int i = 3; i < argc; i++) {
     if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--profile") && i + 1 < argc) index = !strcmp(argv[++i], "index");
     else if (!strcmp(argv[i], "--title")) title = true;
     else if (!strcmp(argv[i], "--standby")) standby = true;
+    else if (!strcmp(argv[i], "--hands")) hands = true;
+    else if (!strcmp(argv[i], "--body")) body = true;
     else if (!strcmp(argv[i], "--divisor") && i + 1 < argc) divisor = atoi(argv[++i]);
   }
 
@@ -282,6 +284,179 @@ int main(int argc, char **argv) {
     CHECK(waits_ok == 130 && hmd_always && proj_always, "standby: waits %d hmd %d projection %d", waits_ok, hmd_always,
           proj_always);
     CHECK(invalid >= 30 && invalid <= 45 && deact == 2 && act >= 4, "standby: invalid %d deact %d act %d", invalid, deact, act);
+    core->Cleanup();
+    return failures ? 1 : 0;
+  }
+
+  if (body) {
+    // --body (fake host script-body.txt): body tracking as SteamVR trackers, from frame 10 to 100. Eight generic
+    // trackers with their Vive tracker roles, VRChat's full-body points, then gone again.
+    auto *settings = (vr::IVRSettings *)core->GetGenericInterface(vr::IVRSettings_Version, &err);
+    CHECK(settings != nullptr, "IVRSettings");
+    // part -> role string suffix, the tracker role SteamVR keeps in its `trackers` settings, and the height the fake
+    // body puts it at
+    static const char *const roles[8] = {"chest",     "left_elbow", "right_elbow", "waist",
+                                         "left_knee", "right_knee", "left_foot",   "right_foot"};
+    static const char *const hints[8] = {"TrackerRole_Chest",    "TrackerRole_LeftElbow", "TrackerRole_RightElbow",
+                                         "TrackerRole_Waist",    "TrackerRole_LeftKnee",  "TrackerRole_RightKnee",
+                                         "TrackerRole_LeftFoot", "TrackerRole_RightFoot"};
+    static const float height[8] = {1.30f, 1.25f, 1.25f, 0.95f, 0.50f, 0.50f, 0.10f, 0.10f};
+    int acts = 0, deacts = 0, on_frames = 0, lost_frames = 0, off_frames = 0;
+    for (int i = 0; i < 150; i++) {
+      vr::TrackedDevicePose_t render[vr::k_unMaxTrackedDeviceCount];
+      CHECK(comp->WaitGetPoses(render, vr::k_unMaxTrackedDeviceCount, nullptr, 0) == vr::VRCompositorError_None, "wait");
+      uint64_t f;
+      sys->GetTimeSinceLastVsync(nullptr, &f);
+      vr::VREvent_t ev;
+      while (sys->PollNextEvent(&ev, sizeof(ev))) {
+        if (ev.trackedDeviceIndex >= 5 && ev.eventType == vr::VREvent_TrackedDeviceActivated) acts++;
+        if (ev.trackedDeviceIndex >= 5 && ev.eventType == vr::VREvent_TrackedDeviceDeactivated) deacts++;
+      }
+      // on: tracked; lost: connected but without a pose (the headset lost the body); off: gone
+      int phase = (f >= 15 && f < 55) || (f >= 83 && f < 95) ? 1 : (f >= 63 && f < 77) ? 2 : f >= 105 ? 3 : 0;
+      if (!phase) continue;
+      vr::TrackedDeviceIndex_t idx[16];
+      int n = int(sys->GetSortedTrackedDeviceIndicesOfClass(vr::TrackedDeviceClass_GenericTracker, idx, 16));
+      if (phase == 2) {
+        lost_frames++;
+        CHECK(n == 8, "frame %llu: %d trackers while the body is lost", (unsigned long long)f, n);
+        for (int k = 0; k < n; k++)
+          CHECK(sys->IsTrackedDeviceConnected(idx[k]) && !render[idx[k]].bPoseIsValid,
+                "frame %llu: tracker %u connected %d pose %d", (unsigned long long)f, idx[k],
+                sys->IsTrackedDeviceConnected(idx[k]), render[idx[k]].bPoseIsValid);
+      } else if (phase == 1) {
+        on_frames++;
+        CHECK(n == 8, "frame %llu: %d trackers", (unsigned long long)f, n);
+        if (n != 8) continue;
+        for (int k = 0; k < n; k++) {
+          vr::TrackedDeviceIndex_t t = idx[k];
+          CHECK(t >= 5 && t < 13, "tracker device %u", t);
+          char type[128] = "", tracking[128] = "";
+          sys->GetStringTrackedDeviceProperty(t, vr::Prop_ControllerType_String, type, sizeof(type), nullptr);
+          sys->GetStringTrackedDeviceProperty(t, vr::Prop_TrackingSystemName_String, tracking, sizeof(tracking), nullptr);
+          int part = int(t) - 5;
+          char want[128];
+          snprintf(want, sizeof(want), "vive_tracker_%s", roles[part]);
+          CHECK(!strcmp(type, want), "tracker %u: type '%s' (want '%s')", t, type, want);
+          CHECK(!strcmp(tracking, "lighthouse"), "tracker %u: tracking system '%s'", t, tracking);
+          CHECK(sys->GetTrackedDeviceClass(t) == vr::TrackedDeviceClass_GenericTracker &&
+                    sys->IsTrackedDeviceConnected(t) && render[t].bPoseIsValid,
+                "tracker %u: class/connected/pose", t);
+          CHECK(near(render[t].mDeviceToAbsoluteTracking.m[1][3], height[part], 1e-4f), "tracker %u: height %f", t,
+                render[t].mDeviceToAbsoluteTracking.m[1][3]);
+          CHECK(sys->GetControllerRoleForTrackedDeviceIndex(t) == vr::TrackedControllerRole_Invalid &&
+                    sys->GetInt32TrackedDeviceProperty(t, vr::Prop_ControllerRoleHint_Int32, nullptr) ==
+                        vr::TrackedControllerRole_OptOut,
+                "tracker %u: not a hand", t);
+          CHECK(!sys->GetBoolTrackedDeviceProperty(t, vr::Prop_HasControllerComponent_Bool, nullptr), "tracker %u: no controller", t);
+          vr::VRControllerState_t cs{};
+          CHECK(!sys->GetControllerState(t, &cs, sizeof(cs)), "tracker %u: no controller state", t);
+          // the role in SteamVR's settings section, as an app that maps trackers by role reads it
+          char role[128] = "";
+          vr::EVRSettingsError serr = vr::VRSettingsError_None;
+          char key[128];
+          snprintf(key, sizeof(key), "/devices/lighthouse/steamac-body-%s", roles[part]);
+          settings->GetString(vr::k_pch_Trackers_Section, key, role, sizeof(role), &serr);
+          CHECK(serr == vr::VRSettingsError_None && !strcmp(role, hints[part]), "tracker %u: role '%s' (%d)", t, role, (int)serr);
+        }
+      } else {
+        off_frames++;
+        CHECK(n == 0, "frame %llu: %d trackers after body tracking stopped", (unsigned long long)f, n);
+      }
+    }
+    printf("body: %d frames tracked, %d lost, %d gone, activations %d deactivations %d\n", on_frames, lost_frames,
+           off_frames, acts, deacts);
+    CHECK(on_frames >= 40 && lost_frames >= 10 && off_frames >= 30, "body: %d on %d lost %d off", on_frames, lost_frames,
+          off_frames);
+    CHECK(acts == 8 && deacts == 8, "body: activations %d deactivations %d", acts, deacts);
+    core->Cleanup();
+    return failures ? 1 : 0;
+  }
+
+  if (hands) {
+    // --hands (fake host script-hands.txt): the left controller is put down at frame 30 and the hand is tracked (open,
+    // a fist at 60, out of view at 90), the controller comes back at 110. As VRChat asks of a streaming driver: the
+    // tracked hand is its own device with a full skeleton, the put-down controller is disconnected and sends nothing.
+    CHECK(input->SetActionManifestPath((data + "/actions.json").c_str()) == vr::VRInputError_None, "manifest");
+    vr::VRActionSetHandle_t set;
+    vr::VRActionHandle_t skel, grab, lhand;
+    vr::VRInputValueHandle_t left_src;
+    input->GetActionSetHandle("/actions/main", &set);
+    input->GetActionHandle("/actions/main/in/SkeletonLeft", &skel);
+    input->GetActionHandle("/actions/main/in/Grab", &grab);
+    input->GetActionHandle("/actions/main/in/LeftHand", &lhand);
+    input->GetInputSourceHandle("/user/hand/left", &left_src);
+    int phase_frames[5] = {}, role_changes = 0;
+    for (int i = 0; i < 140; i++) {
+      vr::TrackedDevicePose_t render[vr::k_unMaxTrackedDeviceCount];
+      CHECK(comp->WaitGetPoses(render, vr::k_unMaxTrackedDeviceCount, nullptr, 0) == vr::VRCompositorError_None, "wait");
+      uint64_t f;
+      sys->GetTimeSinceLastVsync(nullptr, &f);
+      vr::VRActiveActionSet_t as{};
+      as.ulActionSet = set;
+      input->UpdateActionState(&as, sizeof(as), 1);
+      vr::VREvent_t ev;
+      while (sys->PollNextEvent(&ev, sizeof(ev)))
+        if (ev.eventType == vr::VREvent_TrackedDeviceRoleChanged) role_changes++;
+      // the runtime sees the host's hands a frame late: stay clear of the switches
+      int phase = f >= 8 && f < 28 ? 0 : f >= 33 && f < 58 ? 1 : f >= 63 && f < 88 ? 2 : f >= 93 && f < 108 ? 3
+                  : f >= 113 ? 4 : -1;
+      if (phase < 0) continue;
+      phase_frames[phase]++;
+      bool tracked = phase >= 1 && phase <= 3, seen = phase == 1 || phase == 2;
+      vr::EVRSkeletalTrackingLevel level = vr::VRSkeletalTracking_Estimated;
+      CHECK(input->GetSkeletalTrackingLevel(skel, &level) == vr::VRInputError_None &&
+                level == (tracked ? vr::VRSkeletalTracking_Full : vr::VRSkeletalTracking_Estimated),
+            "frame %llu: tracking level %d", (unsigned long long)f, (int)level);
+      CHECK(sys->IsTrackedDeviceConnected(1) == !tracked && sys->IsTrackedDeviceConnected(3) == tracked &&
+                sys->IsTrackedDeviceConnected(2) && !sys->IsTrackedDeviceConnected(4),
+            "frame %llu: devices %d %d %d %d", (unsigned long long)f, sys->IsTrackedDeviceConnected(1),
+            sys->IsTrackedDeviceConnected(2), sys->IsTrackedDeviceConnected(3), sys->IsTrackedDeviceConnected(4));
+      CHECK(render[3].bDeviceIsConnected == tracked && render[3].bPoseIsValid == seen && render[1].bPoseIsValid == !tracked,
+            "frame %llu: render poses left controller %d hand %d/%d", (unsigned long long)f, render[1].bPoseIsValid,
+            render[3].bDeviceIsConnected, render[3].bPoseIsValid);
+      CHECK(sys->GetTrackedDeviceIndexForControllerRole(vr::TrackedControllerRole_LeftHand) == (tracked ? 3u : 1u) &&
+                sys->GetControllerRoleForTrackedDeviceIndex(3) == vr::TrackedControllerRole_LeftHand,
+            "frame %llu: left role", (unsigned long long)f);
+      vr::InputOriginInfo_t oi{};
+      input->GetOriginTrackedDeviceInfo(left_src, &oi, sizeof(oi));
+      CHECK(oi.trackedDeviceIndex == (tracked ? 3u : 1u), "frame %llu: origin device %u", (unsigned long long)f, oi.trackedDeviceIndex);
+      // the put-down controller's held grip does not reach the game
+      vr::InputDigitalActionData_t gd{};
+      input->GetDigitalActionData(grab, &gd, sizeof(gd), 0);
+      CHECK(gd.bState == !tracked, "frame %llu: Grab %d", (unsigned long long)f, gd.bState);
+      vr::InputSkeletalActionData_t sd{};
+      CHECK(input->GetSkeletalActionData(skel, &sd, sizeof(sd)) == vr::VRInputError_None && sd.bActive, "skeleton active");
+      vr::InputPoseActionData_t pd{};
+      input->GetPoseActionDataForNextFrame(lhand, vr::TrackingUniverseStanding, &pd, sizeof(pd), 0);
+      CHECK(pd.bActive && pd.pose.bPoseIsValid, "frame %llu: hand pose action", (unsigned long long)f);
+      if (!seen) continue;
+      char buf[64];
+      sys->GetStringTrackedDeviceProperty(3, vr::Prop_ControllerType_String, buf, sizeof(buf), nullptr);
+      CHECK(!strcmp(buf, "steamac_hand"), "hand controller type %s", buf);
+      vr::VRSkeletalSummaryData_t sum{};
+      CHECK(input->GetSkeletalSummaryData(skel, vr::VRSummaryType_FromDevice, &sum) == vr::VRInputError_None, "summary");
+      bool fist = phase == 2;
+      for (int d = 1; d < 5; d++)
+        CHECK(fist ? sum.flFingerCurl[d] > 0.85f : sum.flFingerCurl[d] < 0.05f, "frame %llu: finger %d curl %f",
+              (unsigned long long)f, d, sum.flFingerCurl[d]);
+      // model space keeps the measured joint positions (the fake host's wrist 6 cm behind the grip)
+      vr::VRBoneTransform_t bones[31];
+      CHECK(input->GetSkeletalBoneData(skel, vr::VRSkeletalTransformSpace_Model, vr::VRSkeletalMotionRange_WithController, bones,
+                                       31) == vr::VRInputError_None,
+            "bones");
+      CHECK(near(bones[1].position.v[0], 0, 1e-4f) && near(bones[1].position.v[1], 0, 1e-4f) &&
+                near(bones[1].position.v[2], 0.06f, 1e-4f),
+            "frame %llu: wrist %f %f %f", (unsigned long long)f, bones[1].position.v[0], bones[1].position.v[1],
+            bones[1].position.v[2]);
+      // index tip: 9.5 cm in front of the grip when open, curled back over the knuckles in a fist
+      float tip = bones[10].position.v[2];
+      CHECK(fist ? tip > -0.03f : near(tip, -0.095f, 1e-3f), "frame %llu: index tip z %f", (unsigned long long)f, tip);
+    }
+    printf("hands: frames per phase %d %d %d %d %d, role changes %d\n", phase_frames[0], phase_frames[1], phase_frames[2],
+           phase_frames[3], phase_frames[4], role_changes);
+    for (int p = 0; p < 5; p++) CHECK(phase_frames[p] >= 10, "phase %d ran %d frames", p, phase_frames[p]);
+    CHECK(role_changes == 2, "role changes %d", role_changes);
     core->Cleanup();
     return failures ? 1 : 0;
   }

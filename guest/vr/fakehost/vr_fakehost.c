@@ -17,6 +17,10 @@
  *   <frame> pose <dev> qx qy qz qw px py pz        dev: HEAD LEFT_GRIP LEFT_AIM RIGHT_GRIP RIGHT_AIM
  *   <frame> velocity <dev> vx vy vz wx wy wz
  *   <frame> disconnect | connect
+ *   <frame> hand <L|R> open|fist|lost|controller   optical hand tracking (SVR_HANDS): the controller is put down and
+ *                                                   the hand is seen open / as a fist / not seen; or picked up again
+ *   <frame> body on|lost|off                      body tracking (SVR_BODY): eight trackers at fixed spots, eight
+ *                                                   without a valid pose, or none
  * An input keeps its value until changed. A scripted pose replaces the synthetic one from that frame on.
  * Log lines (JSON): {"ev":"hello"...}, {"ev":"submit",...,"ok":true}, {"ev":"haptic",...}, {"ev":"summary",...}.
  */
@@ -41,7 +45,9 @@ static const char *in_names[SVR_IN_COUNT] = {
     "B_CLICK",       "B_TOUCH",       "MENU_CLICK",     "SYSTEM_CLICK",   "THUMBREST_TOUCH", "TRACKPAD_X",
     "TRACKPAD_Y",    "TRACKPAD_TOUCH", "TRACKPAD_FORCE"};
 
-enum { EV_IN, EV_POSE, EV_VEL, EV_CONN };
+enum { EV_IN, EV_POSE, EV_VEL, EV_CONN, EV_HAND, EV_BODY };
+enum { HAND_CONTROLLER, HAND_OPEN, HAND_FIST, HAND_LOST };
+static const char *hand_modes[] = {"controller", "open", "fist", "lost"};
 struct event {
   uint64_t frame;
   int kind, hand, id, dev;
@@ -64,7 +70,7 @@ static struct {
 } hist[HIST];
 
 static struct {
-  unsigned frames, submits, submit_errors, haptics, hellos;
+  unsigned frames, submits, submit_errors, haptics, hellos, hand_queries, body_queries;
 } stats;
 
 static int64_t now_ns(void) {
@@ -113,6 +119,19 @@ static int load_script(const char *path) {
     } else if (!strcmp(kind, "disconnect") || !strcmp(kind, "connect")) {
       e.kind = EV_CONN;
       e.v[0] = !strcmp(kind, "connect");
+    } else if (!strcmp(kind, "body")) {
+      if (sscanf(p, "%*u %*s %63s", a) != 1) goto bad;
+      e.kind = EV_BODY;
+      if (!strcmp(a, "on")) e.v[0] = 1;
+      else if (!strcmp(a, "lost")) e.v[0] = 2; /* listed, no valid pose: the headset lost the body */
+      else if (!strcmp(a, "off")) e.v[0] = 0;
+      else goto bad;
+    } else if (!strcmp(kind, "hand")) {
+      if (sscanf(p, "%*u %*s %63s %63s", a, b) != 2) goto bad;
+      e.kind = EV_HAND;
+      e.hand = a[0] == 'R' || a[0] == 'r';
+      e.id = find_name(hand_modes, 4, b);
+      if (e.id < 0) goto bad;
     } else {
       goto bad;
     }
@@ -190,6 +209,97 @@ static void state_at(uint64_t f, double t, struct svr_frame_rep *r) {
     if (has_scripted[d]) r->pose[d] = scripted[d];
   if (!r->connected)
     for (int d = 0; d < SVR_DEV_COUNT; d++) r->pose[d].flags = 0;
+}
+
+/* A synthetic tracked hand in OpenXR joint conventions (XR_EXT_hand_tracking: -Z along each bone toward the tip, +Y out
+ * of the back of the hand, X = Y x Z, so the thumb is on +X for the left hand and on -X for the right), relative to the
+ * grip pose: the wrist 6 cm behind the grip, fingers forward along -Z. Each knuckle bends toward the palm (-Y) by
+ * `bend` radians (thumb: half that). */
+static void rot_q(const float q[4], const float v[3], float out[3]) {
+  float tx = 2 * (q[1] * v[2] - q[2] * v[1]), ty = 2 * (q[2] * v[0] - q[0] * v[2]), tz = 2 * (q[0] * v[1] - q[1] * v[0]);
+  out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+  out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+  out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
+
+/* joints first..first+n-1 from `base`; joint k is bent by (start + k) * bend */
+static void chain(struct svr_hand_joint *j, int first, int n, const float base[3], float yaw, float bend, int start,
+                  const float *len) {
+  float p[3] = {base[0], base[1], base[2]};
+  for (int k = 0; k < n; k++) {
+    /* Ry(yaw) * Rx(-a): the digit turned toward its side, each joint bent further toward the palm */
+    float a = -bend * (float)(start + k);
+    float cy = cosf(yaw / 2), sy = sinf(yaw / 2), cx = cosf(a / 2), sx = sinf(a / 2);
+    float q[4] = {cy * sx, sy * cx, -sy * sx, cy * cx};
+    struct svr_hand_joint *o = &j[first + k];
+    memcpy(o->orientation, q, sizeof(q));
+    memcpy(o->position, p, sizeof(p));
+    o->radius = 0.008f;
+    if (k + 1 < n) {
+      const float along[3] = {0, 0, -len[k]};
+      float d[3];
+      rot_q(q, along, d);
+      for (int i = 0; i < 3; i++) p[i] += d[i];
+    }
+  }
+}
+
+static void fake_hand(int hand, float bend, struct svr_hand_joint j[SVR_HAND_JOINTS]) {
+  float side = hand ? -1.0f : 1.0f; /* the thumb's side along x */
+  memset(j, 0, sizeof(struct svr_hand_joint) * SVR_HAND_JOINTS);
+  j[0].orientation[3] = 1, j[0].position[2] = 0.02f, j[0].radius = 0.01f; /* palm */
+  j[1].orientation[3] = 1, j[1].position[2] = 0.06f, j[1].radius = 0.01f; /* wrist */
+  const float thumb_len[3] = {0.04f, 0.035f, 0.03f};
+  const float thumb_base[3] = {side * 0.02f, -0.01f, 0.05f};
+  chain(j, 2, 4, thumb_base, side * 0.6f, bend / 2, 0, thumb_len);
+  const float finger_x[4] = {0.022f, 0.004f, -0.014f, -0.03f};
+  const float finger_len[4][4] = {{0.065f, 0.04f, 0.025f, 0.02f}, {0.065f, 0.045f, 0.028f, 0.022f},
+                                  {0.062f, 0.042f, 0.026f, 0.02f}, {0.058f, 0.032f, 0.02f, 0.018f}};
+  for (int f = 0; f < 4; f++) {
+    const float base[3] = {side * finger_x[f], 0, 0.055f};
+    /* the metacarpal stays straight; the knuckles from the proximal one on bend */
+    chain(j, 6 + f * 5, 2, base, 0, 0, 0, finger_len[f]);
+    float knuckle[3];
+    memcpy(knuckle, j[7 + f * 5].position, sizeof(knuckle));
+    chain(j, 7 + f * 5, 4, knuckle, 0, bend, 1, finger_len[f] + 1);
+  }
+}
+
+/* body tracking: eight trackers at fixed spots of the stage, the head's yaw applied to them */
+static int body_on_at(uint64_t f) {
+  int on = 0;
+  for (size_t i = 0; i < n_events && events[i].frame <= f; i++)
+    if (events[i].kind == EV_BODY) on = (int)events[i].v[0]; /* 0 off, 1 on, 2 lost */
+  return on;
+}
+
+static void fake_body(const struct svr_pose *head, int valid, struct svr_body_rep *r) {
+  /* chest, elbows, hips, knees, feet: VRChat's full-body points, standing at 1.7 m */
+  static const float spot[SVR_BODY_PARTS][3] = {
+      {0, 1.30f, -0.20f},  {0.30f, 1.25f, -0.20f}, {-0.30f, 1.25f, -0.20f}, {0, 0.95f, -0.20f},
+      {0.10f, 0.50f, -0.20f}, {-0.10f, 0.50f, -0.20f}, {0.10f, 0.10f, -0.25f}, {-0.10f, 0.10f, -0.25f},
+  };
+  float q[4] = {head->orientation[0], head->orientation[1], head->orientation[2], head->orientation[3]};
+  r->count = SVR_BODY_PARTS;
+  for (int part = 0; part < SVR_BODY_PARTS; part++) {
+    struct svr_body_tracker *t = &r->tracker[part];
+    /* the stage yaw only: the body stays upright while the head turns */
+    float yaw = 2.0f * atan2f(q[1], q[3]);
+    float s = sinf(yaw), c = cosf(yaw);
+    t->part = (uint32_t)part;
+    t->flags = valid ? (SVR_POSE_VALID | SVR_POSE_TRACKED) : 0;
+    t->position[0] = c * spot[part][0] - s * spot[part][2];
+    t->position[1] = spot[part][1];
+    t->position[2] = s * spot[part][0] + c * spot[part][2];
+    t->orientation[0] = 0, t->orientation[1] = sinf(yaw / 2), t->orientation[2] = 0, t->orientation[3] = cosf(yaw / 2);
+  }
+}
+
+static int hand_mode_at(uint64_t f, int hand) {
+  int mode = HAND_CONTROLLER;
+  for (size_t i = 0; i < n_events && events[i].frame <= f; i++)
+    if (events[i].kind == EV_HAND && events[i].hand == hand) mode = events[i].id;
+  return mode;
 }
 
 static void fill_view(float fov[2][4], float *ipd) {
@@ -330,6 +440,36 @@ static int handle(int fd, const void *buf, size_t n) {
       struct svr_ack a = {{SVR_HAPTIC, sizeof(a)}, 0, 0};
       return send(fd, &a, sizeof(a), MSG_NOSIGNAL) == sizeof(a) ? 0 : -1;
     }
+    case SVR_HANDS: {
+      /* the hands as of the newest frame handed out */
+      struct svr_hands_rep r = {{SVR_HANDS, sizeof(r)}};
+      r.host_now = now_ns();
+      for (int hnd = 0; hnd < 2; hnd++) {
+        int mode = hand_mode_at(stats.frames, hnd);
+        struct svr_hand *o = &r.hand[hnd];
+        o->time = r.host_now;
+        if (mode == HAND_CONTROLLER) continue;
+        o->flags = SVR_HAND_ACTIVE;
+        if (mode == HAND_LOST) continue;
+        o->flags |= SVR_HAND_VALID;
+        fake_hand(hnd, mode == HAND_FIST ? 80 * (float)M_PI / 180 : 0, o->joint);
+      }
+      stats.hand_queries++;
+      return send(fd, &r, sizeof(r), MSG_NOSIGNAL) == sizeof(r) ? 0 : -1;
+    }
+    case SVR_BODY: {
+      struct svr_body_rep r = {{SVR_BODY, sizeof(r)}};
+      r.host_now = now_ns();
+      struct svr_pose pose[SVR_DEV_COUNT];
+      synthetic((double)((r.host_now - t0) * 1e-9), pose);
+      int mode = body_on_at(stats.frames);
+      if (mode) {
+        r.time = r.host_now;
+        fake_body(&pose[SVR_DEV_HEAD], mode == 1, &r);
+      }
+      stats.body_queries++;
+      return send(fd, &r, sizeof(r), MSG_NOSIGNAL) == sizeof(r) ? 0 : -1;
+    }
     default:
       return -1;
   }
@@ -340,8 +480,10 @@ static void on_signal(int s) { (void)s, stop = 1; }
 
 static void summary(void) {
   if (!logf_) return;
-  fprintf(logf_, "{\"ev\":\"summary\",\"hellos\":%u,\"frames\":%u,\"submits\":%u,\"submit_errors\":%u,\"haptics\":%u}\n",
-          stats.hellos, stats.frames, stats.submits, stats.submit_errors, stats.haptics);
+  fprintf(logf_,
+          "{\"ev\":\"summary\",\"hellos\":%u,\"frames\":%u,\"submits\":%u,\"submit_errors\":%u,\"haptics\":%u,\"hand_queries\":%u,"
+          "\"body_queries\":%u}\n",
+          stats.hellos, stats.frames, stats.submits, stats.submit_errors, stats.haptics, stats.hand_queries, stats.body_queries);
   fflush(logf_);
 }
 

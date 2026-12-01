@@ -361,7 +361,7 @@ static Adapter make_wivrn(WivrnConfig cfg, bool link)
 	Adapter a;
 	a.control = std::make_unique<WivrnControl>(s);
 	a.announce = [&s, cfg] {
-		printf("listening on port %d, protocol %016" PRIx64 " (WiVRn v26.9)%s\n", s.port(), WivrnSession::protocol_version(),
+		printf("listening on port %d, protocol %016" PRIx64 " (WiVRn v26.11)%s\n", s.port(), WivrnSession::protocol_version(),
 		       cfg.advertise ? ", advertised as _wivrn._tcp" : "");
 		announce_pairing(s, cfg);
 	};
@@ -515,9 +515,15 @@ static int testpattern(Adapter & adapter)
 		{
 			adapter.report();
 			if (audio)
-				printf("audio speaker packets %" PRIu64 " frames %" PRIu64 " discarded %" PRIu64 " mic frames %" PRIu64 "\n",
+			{
+				// the headset microphone as it arrives, before the guest's own volume: 0 dBFS = full scale
+				uint32_t peak = audio->stats().take_mic_peak();
+				double dbfs = peak ? 20.0 * std::log10(peak / 32768.0) : -120.0;
+				printf("audio speaker packets %" PRIu64 " frames %" PRIu64 " discarded %" PRIu64 " mic frames %" PRIu64
+				       " mic peak %.1f dBFS\n",
 				       audio->stats().speaker_packets.load(), audio->stats().speaker_frames.load(),
-				       audio->stats().speaker_discarded.load(), audio->stats().mic_frames.load());
+				       audio->stats().speaker_discarded.load(), audio->stats().mic_frames.load(), dbfs);
+			}
 			fflush(stdout);
 			last_report = now_ns();
 		}
@@ -602,6 +608,18 @@ static int serve_link(Adapter & adapter, int link_fd, const std::string & mach_n
 			       q(l.submit_to_copied, .5), q(l.submit_to_copied, .99), q(l.copied_to_received, .5),
 			       q(l.copied_to_received, .99), q(l.received_to_sent, .5), q(l.received_to_sent, .99), q(l.total, .5),
 			       q(l.total, .99), q(l.compose_gpu, .5), s.last_encode_ns / 1e6, s.last_decode_ns / 1e6);
+			if (audio)
+			{
+				// the headset microphone as it arrives, before any guest volume: 0 dBFS = full scale. mic frames 0
+				// while a game records means the headset sends nothing (its mic off or not permitted on the headset).
+				uint32_t peak = audio->stats().take_mic_peak();
+				double dbfs = peak ? 20.0 * std::log10(peak / 32768.0) : -120.0;
+				auto & as = audio->stats();
+				printf("audio speaker packets %" PRIu64 " frames %" PRIu64 " discarded %" PRIu64 " mic frames %" PRIu64
+				       " mic peak %.1f dBFS mic switches %" PRIu64 "\n",
+				       as.speaker_packets.load(), as.speaker_frames.load(), as.speaker_discarded.load(),
+				       as.mic_frames.load(), dbfs, as.mic_switches.load());
+			}
 			if (pipeline.release_adaptive())
 			{
 				auto e = pipeline.release_estimate();

@@ -24,6 +24,12 @@
 
 _Static_assert(VRL_INPUT_COUNT == SVR_IN_COUNT, "vrlink.h and the guest protocol disagree on input ids");
 _Static_assert((int)VRL_DEV_COUNT == (int)SVR_DEV_COUNT && sizeof(struct vrl_pose) == sizeof(struct svr_pose), "pose layout");
+_Static_assert(VRL_HAND_JOINTS == SVR_HAND_JOINTS && sizeof(struct vrl_hand_joint) == sizeof(struct svr_hand_joint) &&
+                   VRL_HAND_ACTIVE == SVR_HAND_ACTIVE && VRL_HAND_VALID == SVR_HAND_VALID,
+               "hand joint layout");
+_Static_assert(VRL_BODY_PARTS == SVR_BODY_PARTS && sizeof(struct vrl_body_tracker) == sizeof(struct svr_body_tracker) &&
+                   offsetof(struct vrl_body_tracker, lin_vel) == offsetof(struct svr_body_tracker, lin_vel),
+               "body tracker layout");
 /* the guest runtime builds WMTVRSubmitInfo from its own mirror of the struct */
 _Static_assert(sizeof(struct svr_wmtvr_submit) == sizeof(struct WMTVRSubmitInfo) &&
                    offsetof(struct svr_wmtvr_submit, wait_value) == offsetof(struct WMTVRSubmitInfo, wait_value) &&
@@ -65,6 +71,8 @@ struct wmtr_vr {
   struct wmtr_vr_cadence cadence; /* SVR_FRAME ids/times (wmtr_vr_frame_cadence), under `lock` */
   struct vrl_poses poses;
   struct vrl_input input;
+  struct vrl_hand hands[2];
+  struct vrl_body body;
   _Atomic uint64_t queries, haptics;
   _Atomic int have_state; /* a VRL_STATE arrived on this link */
   int64_t state_wait_ns;  /* when a hello last waited for it */
@@ -194,7 +202,7 @@ drain_releases(struct wmtr_vr *vr) {
   pthread_mutex_lock(&vr->lock);
   union {
     struct vrl_header h; struct vrl_release r; struct vrl_state s; struct vrl_timing t; struct vrl_poses p;
-    struct vrl_input i; uint8_t raw[2048];
+    struct vrl_input i; struct vrl_hand hd; struct vrl_body bd; uint8_t raw[2048];
   } u;
   for (;;) {
     ssize_t n = recv(vr->fd, &u, sizeof u, MSG_DONTWAIT);
@@ -216,6 +224,8 @@ drain_releases(struct wmtr_vr *vr) {
     case VRL_TIMING: if (n == sizeof u.t) vr->timing = u.t; break;
     case VRL_POSES: if (n == sizeof u.p) vr->poses = u.p; break;
     case VRL_INPUT: if (n == sizeof u.i) vr->input = u.i; break;
+    case VRL_HAND: if (n == sizeof u.hd && u.hd.hand < 2) vr->hands[u.hd.hand] = u.hd; break;
+    case VRL_BODY: if (n == sizeof u.bd) vr->body = u.bd; break;
     default: break;
     }
   }
@@ -347,6 +357,32 @@ query_locked(struct wmtr_vr *vr, void *buf, uint32_t size) {
     if (ok) atomic_fetch_add(&vr->haptics, 1);
     struct svr_ack a = {{SVR_HAPTIC, sizeof a}, ok ? 0 : -107 /* ENOTCONN */, 0};
     memcpy(buf, &a, sizeof a);
+    return STATUS_SUCCESS;
+  }
+  case SVR_BODY: {
+    if (q->size != sizeof(struct svr_body_req) || size < sizeof(struct svr_body_rep)) return STATUS_INVALID_PARAMETER;
+    struct svr_body_rep r = {{SVR_BODY, sizeof r}};
+    r.host_now = now_ns();
+    if (vr && connected && vr->body.h.type) {
+      r.time = vr->body.time;
+      r.count = vr->body.count < SVR_BODY_PARTS ? vr->body.count : SVR_BODY_PARTS;
+      memcpy(r.tracker, vr->body.tracker, r.count * sizeof r.tracker[0]);
+    }
+    memcpy(buf, &r, sizeof r);
+    return STATUS_SUCCESS;
+  }
+  case SVR_HANDS: {
+    if (q->size != sizeof(struct svr_hands_req) || size < sizeof(struct svr_hands_rep)) return STATUS_INVALID_PARAMETER;
+    struct svr_hands_rep r = {{SVR_HANDS, sizeof r}};
+    r.host_now = now_ns();
+    for (int h = 0; vr && connected && h < 2; h++) {
+      const struct vrl_hand *src = &vr->hands[h];
+      if (!src->h.type) continue; /* nothing from the host yet */
+      r.hand[h].time = src->time;
+      r.hand[h].flags = src->flags;
+      memcpy(r.hand[h].joint, src->joint, sizeof r.hand[h].joint);
+    }
+    memcpy(buf, &r, sizeof r);
     return STATUS_SUCCESS;
   }
   default:

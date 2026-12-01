@@ -256,6 +256,144 @@ static Fov from_xr(const XrFovf & f)
 	return Fov{f.angleLeft, f.angleRight, f.angleUp, f.angleDown};
 }
 
+// ---- body tracking: the headset's body joints onto SteamVR trackers -----------------------------------------------
+// The joint each body part is worn at, per joint set a headset can send: XR_META_body_tracking_full_body (Quest 3,
+// 84 joints), XR_FB_body_tracking (70 joints, no knees or feet) and XR_BD_body_tracking (24 joints). -1: not in the set.
+struct body_joint
+{
+	BodyPart part;
+	int meta, fb, bd;
+};
+constexpr body_joint body_joints[] = {
+        {BodyPart::chest, XR_FULL_BODY_JOINT_CHEST_META, XR_BODY_JOINT_CHEST_FB, XR_BODY_JOINT_SPINE3_BD},
+        {BodyPart::left_elbow, XR_FULL_BODY_JOINT_LEFT_ARM_LOWER_META, XR_BODY_JOINT_LEFT_ARM_LOWER_FB, XR_BODY_JOINT_LEFT_ELBOW_BD},
+        {BodyPart::right_elbow, XR_FULL_BODY_JOINT_RIGHT_ARM_LOWER_META, XR_BODY_JOINT_RIGHT_ARM_LOWER_FB, XR_BODY_JOINT_RIGHT_ELBOW_BD},
+        {BodyPart::hips, XR_FULL_BODY_JOINT_HIPS_META, XR_BODY_JOINT_HIPS_FB, XR_BODY_JOINT_PELVIS_BD},
+        {BodyPart::left_knee, XR_FULL_BODY_JOINT_LEFT_LOWER_LEG_META, -1, XR_BODY_JOINT_LEFT_KNEE_BD},
+        {BodyPart::right_knee, XR_FULL_BODY_JOINT_RIGHT_LOWER_LEG_META, -1, XR_BODY_JOINT_RIGHT_KNEE_BD},
+        {BodyPart::left_foot, XR_FULL_BODY_JOINT_LEFT_FOOT_TRANSVERSE_META, -1, XR_BODY_JOINT_LEFT_FOOT_BD},
+        {BodyPart::right_foot, XR_FULL_BODY_JOINT_RIGHT_FOOT_TRANSVERSE_META, -1, XR_BODY_JOINT_RIGHT_FOOT_BD},
+};
+static uint32_t body_part_bit(BodyPart p)
+{
+	return 1u << uint32_t(p);
+}
+// a body joint's pose: `root` (absolute) times the joint's position (10th of mm) and orientation relative to it
+static Pose from_packed(const fh::meta_body::packed_pose & p, const Pose & root)
+{
+	XrQuaternionf q = p.orientation;
+	Pose local{.orientation = {q.x, q.y, q.z, q.w},
+	           .position = {p.position.x / 1e4f, p.position.y / 1e4f, p.position.z / 1e4f}};
+	return multiply(root, local);
+}
+static Pose from_pose(const fh::meta_body::pose & p)
+{
+	XrQuaternionf q = p.orientation;
+	return Pose{.orientation = {q.x, q.y, q.z, q.w}, .position = {p.position.x, p.position.y, p.position.z}};
+}
+
+static void add_body_tracker(std::vector<BodyTrackerPose> & out, BodyPart part, ns t, const Pose & pose, uint8_t flags)
+{
+	out.push_back({.part = part,
+	                .time = t,
+	                .pose = pose,
+	                .orientation_valid = bool(flags & fh::orientation_valid),
+	                .position_valid = bool(flags & fh::position_valid)});
+}
+
+// meta_body (XR_META_body_tracking_full_body / XR_FB_body_tracking): a root pose and the other joints packed relative
+// to it; the parts the user enabled become trackers.
+static std::vector<BodyTrackerPose> from_body(const fh::meta_body & pkt, ns t, uint32_t parts)
+{
+	std::vector<BodyTrackerPose> out;
+	std::visit(
+	        [&](auto & set) {
+		        using S = std::decay_t<decltype(set)>;
+		        if constexpr (not std::is_same_v<S, std::monostate>)
+		        {
+			        constexpr bool meta = std::is_same_v<S, fh::meta_body::meta_joints>;
+			        Pose root = from_pose(set.root);
+			        for (const auto & j: body_joints)
+			        {
+				        int index = meta ? j.meta : j.fb;
+				        if (index < 0 or not(parts & body_part_bit(j.part)))
+					        continue;
+				        const auto & joint = set.joints[index - 1]; // joints[0] is joint 1
+				        add_body_tracker(out, j.part, t, from_packed(joint, root), joint.flags);
+			        }
+		        }
+	        },
+	        pkt.joints);
+	return out;
+}
+
+// bd_body (XR_BD_body_tracking): every joint in the tracking space
+static std::vector<BodyTrackerPose> from_body(const fh::bd_body & pkt, ns t, uint32_t parts)
+{
+	std::vector<BodyTrackerPose> out;
+	for (const auto & j: body_joints)
+	{
+		if (j.bd < 0 or not(parts & body_part_bit(j.part)))
+			continue;
+		const auto & p = pkt.joints[j.bd];
+		XrQuaternionf q = p.orientation;
+		add_body_tracker(out, j.part, t,
+		                 Pose{.orientation = {q.x, q.y, q.z, q.w}, .position = {p.position.x, p.position.y, p.position.z}},
+		                 p.flags);
+	}
+	return out;
+}
+
+// The hand drives the input while the runtime gives it a hand profile (XR_EXT_hand_interaction) or none at all.
+static bool is_controller(uint8_t profile)
+{
+	using p = wivrn::interaction_profile;
+	switch (p(profile))
+	{
+		case p::none:
+		case p::khr_simple_controller:
+		case p::ext_hand_interaction_ext:
+			return false;
+		default:
+			return true;
+	}
+}
+
+static_assert(XR_HAND_JOINT_COUNT_EXT == hand_joint_count);
+
+static HandTracking from_wivrn(const fh::hand_tracking & pkt, ns time, uint8_t profile)
+{
+	using id = fh::hand_tracking::hand_id;
+	HandTracking h;
+	h.hand = pkt.hand == id::right or pkt.hand == id::right_controller ? 1 : 0;
+	h.time = time;
+	h.controller = is_controller(profile);
+	// a skeleton the runtime estimates from a held controller (XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT, WiVRn
+	// v26.11 asks for it): the controller is the input, its fingers follow its own sensors
+	if (pkt.hand == id::left_controller or pkt.hand == id::right_controller)
+	{
+		h.controller = true;
+		return h;
+	}
+	if (not pkt.joints)
+		return h;
+	h.valid = true;
+	for (size_t i = 0; i < hand_joint_count; ++i)
+	{
+		const auto & j = (*pkt.joints)[i];
+		XrQuaternionf q = j.orientation;
+		h.joints[i].pose = Pose{
+		        .orientation = {q.x, q.y, q.z, q.w},
+		        .position = {j.position.x, j.position.y, j.position.z},
+		};
+		h.joints[i].radius = j.radius * 1e-4f; // 10ths of a millimetre
+		const uint8_t needed = fh::orientation_valid | fh::position_valid;
+		if ((j.flags & needed) != needed)
+			h.valid = false;
+	}
+	return h;
+}
+
 static XrFovf to_xr(const Fov & f)
 {
 	return XrFovf{f.left, f.right, f.up, f.down};
@@ -286,9 +424,16 @@ struct WivrnSession::impl
 
 	ClockOffset clock;
 	std::array<PoseHistory, size_t(Device::count)> history;
+	// the headset's current interaction profile per hand (wivrn::interaction_profile), from its tracking packets
+	std::array<std::atomic<uint8_t>, 2> hand_profile{};
+	// body tracking: the headset's type (fh::body_type), and which body parts the user wants as trackers
+	// (headset_info settings, then settings_changed; all parts if the headset never says)
+	std::atomic<uint8_t> body_type{0};
+	std::atomic<uint32_t> body_parts{0xffffffffu};
 	std::mutex view_mutex;
 	std::array<Pose, 2> view_pose{};  // eye relative to head
 	std::array<Fov, 2> view_fov{};
+	std::atomic<bool> got_view_fov{false}; // this connection's tracking has carried the views' FOV
 
 	// encoder state
 	mutable std::mutex encode_mutex;          // encoder (re)creation
@@ -683,11 +828,16 @@ void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 		throw std::runtime_error("headset info: stream size " + std::to_string(h.eye_width) + "x" + std::to_string(h.eye_height));
 	if (h.render_eye_width < 16 or h.render_eye_height < 16)
 		h.render_eye_width = h.eye_width, h.render_eye_height = h.eye_height;
-	for (int i = 0; i < 2; ++i)
-		h.fov[i] = from_xr(hi.fov[i]);
-	for (auto c: hi.supported_codecs)
 	{
-		switch (c)
+		// replaced by the views of the headset's first tracking (run_connection); until then the last headset's FOV,
+		// or a Meta Quest 3's under WiVRn (left eye -54/+40 deg horizontal, +44/-55 deg vertical; right mirrored)
+		std::lock_guard lock(view_mutex);
+		bool have = view_fov[0].right - view_fov[0].left > 0.1f;
+		h.fov = have ? view_fov : std::array<Fov, 2>{Fov{-0.94f, 0.70f, 0.77f, -0.96f}, Fov{-0.70f, 0.94f, 0.77f, -0.96f}};
+	}
+	for (auto & capability: hi.supported_codecs)
+	{
+		switch (capability.codec)
 		{
 			case wivrn::h264:
 				h.codecs.push_back(Codec::h264);
@@ -704,6 +854,9 @@ void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 		}
 	}
 	h.hand_tracking = hi.hand_tracking;
+	h.body_tracking = hi.body_tracking != fh::body_type::none;
+	body_type = uint8_t(hi.body_tracking);
+	body_parts = hi.settings.enabled_body_parts; // which parts the user made trackers (default: all)
 	h.eye_gaze = hi.eye_gaze;
 	h.name = hi.system_name;
 	if (hi.speaker and valid_audio(*hi.speaker))
@@ -762,6 +915,15 @@ void WivrnSession::impl::on_headset_info(const fh::headset_info_packet & hi)
 		for (XrDuration t = 0; t <= latency; t += (dev == wivrn::device_id::HEAD ? 3'000'000 : 10'000'000))
 			tc.pattern.push_back({.device = dev, .prediction_ns = t});
 	}
+	// Hand joints once per frame each, unpredicted: the host keeps only the newest sample and the guest moves it with
+	// the grip pose it predicts (VrPipeline sends the joints relative to the grip). The client only creates its hand
+	// trackers for hands in the pattern, and only when hand tracking is on in its settings.
+	if (h.hand_tracking)
+		for (auto dev: {wivrn::device_id::LEFT_HAND, wivrn::device_id::RIGHT_HAND})
+			tc.pattern.push_back({.device = dev, .prediction_ns = 0});
+	// body tracking (meta_body packets): one sample per frame; the client sends it only when it is in the pattern
+	if (h.body_tracking)
+		tc.pattern.push_back({.device = wivrn::device_id::BODY, .prediction_ns = 0});
 	tc.motions_to_photons = latency;
 	control->send(std::move(tc));
 
@@ -813,6 +975,8 @@ void WivrnSession::impl::handle(fh::packets && packet)
 		        {
 			        stats.tracking++;
 			        ns t = clock.from_headset(pkt.timestamp);
+			        for (int i = 0; i < 2; ++i)
+				        hand_profile[i] = uint8_t(pkt.interaction_profiles[i]);
 			        std::vector<TrackedPose> poses;
 			        for (auto & dp: pkt.device_poses)
 			        {
@@ -835,14 +999,30 @@ void WivrnSession::impl::handle(fh::packets && packet)
 			        }
 			        {
 				        std::lock_guard lock(view_mutex);
+				        bool fov_valid = true;
+				        for (int i = 0; i < 2; ++i)
+					        fov_valid = fov_valid and pkt.views[i].fov.angleRight - pkt.views[i].fov.angleLeft > 0.1f and
+					                    pkt.views[i].fov.angleUp - pkt.views[i].fov.angleDown > 0.1f;
 				        for (int i = 0; i < 2; ++i)
 				        {
 					        view_pose[i] = from_xr(pkt.views[i].pose);
-					        view_fov[i] = from_xr(pkt.views[i].fov);
+					        if (fov_valid)
+						        view_fov[i] = from_xr(pkt.views[i].fov);
 				        }
+				        if (fov_valid)
+					        got_view_fov = true;
 			        }
 			        if (listener and not poses.empty())
 				        listener->on_tracking(poses);
+		        }
+		        else if constexpr (std::is_same_v<T, fh::hand_tracking>)
+		        {
+			        stats.hand_tracking++;
+			        using id = fh::hand_tracking::hand_id;
+			        if (not listener or pkt.hand > id::right_controller)
+				        return;
+			        int hand = pkt.hand == id::right or pkt.hand == id::right_controller ? 1 : 0;
+			        listener->on_hand_tracking(from_wivrn(pkt, clock.from_headset(pkt.timestamp), hand_profile[hand]));
 		        }
 		        else if constexpr (std::is_same_v<T, fh::feedback>)
 		        {
@@ -871,8 +1051,19 @@ void WivrnSession::impl::handle(fh::packets && packet)
 				        listener->on_input(v);
 			        }
 		        }
+		        else if constexpr (std::is_same_v<T, fh::meta_body>)
+		        {
+			        if (listener)
+				        listener->on_body_tracking(from_body(pkt, clock.from_headset(pkt.timestamp), body_parts));
+		        }
+		        else if constexpr (std::is_same_v<T, fh::bd_body>)
+		        {
+			        if (listener)
+				        listener->on_body_tracking(from_body(pkt, clock.from_headset(pkt.timestamp), body_parts));
+		        }
 		        else if constexpr (std::is_same_v<T, fh::settings_changed>)
 		        {
+			        body_parts = pkt.enabled_body_parts;
 			        if (pkt.bitrate_bps)
 			        {
 				        std::scoped_lock lock(encode_mutex, eye_mutex[0], eye_mutex[1]);
@@ -900,9 +1091,11 @@ void WivrnSession::impl::handle(fh::packets && packet)
 		        }
 		        else if constexpr (std::is_same_v<T, fh::battery>)
 		        {
+			        if (pkt.device != wivrn::device_id::HEAD) // controllers and gamepads report theirs too
+				        return;
 			        std::lock_guard lock(cnx_mutex);
-			        if (pkt.present)
-				        battery = Battery{pkt.charge, pkt.charging};
+			        if (pkt.charge)
+				        battery = Battery{*pkt.charge, pkt.charging};
 			        else
 				        battery.reset();
 		        }
@@ -925,7 +1118,7 @@ void WivrnSession::impl::handle(fh::packets && packet)
 		        }
 		        else
 		        {
-			        // Remaining packets ( hand/body/face tracking, app launcher, battery, ...) are not used by M0.
+			        // Remaining packets (body/face tracking, derived poses, ...) are not used.
 		        }
 	        },
 	        std::move(packet));
@@ -947,14 +1140,13 @@ void WivrnSession::impl::run_connection(wivrn::TCP && tcp)
 	clock.reset();
 	for (auto & h: history)
 		h.clear();
+	for (auto & p: hand_profile)
+		p = 0;
+	got_view_fov = false;
 	on_headset_info(hi);
-	is_connected = true;
-	if (listener)
-		listener->on_connected(*info);
 
 	auto next_sync = std::chrono::steady_clock::now();
-	while (not quit)
-	{
+	auto step = [&] {
 		auto now = std::chrono::steady_clock::now();
 		if (now >= next_sync)
 		{
@@ -985,7 +1177,29 @@ void WivrnSession::impl::run_connection(wivrn::TCP && tcp)
 			while (auto pkt = stream->receive_pending())
 				handle(std::move(*pkt));
 		}
+	};
+
+	// WiVRn v26.11 headsets report their FOV only with their tracking (headset_info has none since protocol revision
+	// 2): the game is given the headset's projection at connect, so wait for the first views, bounded.
+	auto fov_deadline = std::chrono::steady_clock::now() + 2s;
+	while (not quit and not got_view_fov and std::chrono::steady_clock::now() < fov_deadline)
+		step();
+	{
+		std::lock_guard lock(cnx_mutex);
+		if (got_view_fov)
+		{
+			std::lock_guard v(view_mutex);
+			info->fov = view_fov;
+		}
+		else
+			log("no FOV in the headset's tracking yet: using the last headset's (or a Quest 3's)");
 	}
+	is_connected = true;
+	if (listener)
+		listener->on_connected(*info);
+
+	while (not quit)
+		step();
 }
 
 void WivrnSession::impl::accept_loop()
@@ -1166,7 +1380,7 @@ void WivrnSession::start(SessionListener * l)
 		p->publisher = std::make_unique<DnssdPublisher>(host, "_wivrn._tcp", p->bound_port,
 		                                                std::map<std::string, std::string>{
 		                                                        {"protocol", proto},
-		                                                        {"version", "steamac-vrhost (WiVRn v26.9 protocol)"},
+		                                                        {"version", "steamac-vrhost (WiVRn v26.11 protocol)"},
 		                                                        {"cookie", p->cookie},
 		                                                });
 	}

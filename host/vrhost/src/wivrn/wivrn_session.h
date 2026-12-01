@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// WiVRn adapter: a minimal WiVRn-compatible server (protocol of WiVRn v26.9, see third_party/wivrn/UPSTREAM.md)
+// WiVRn adapter: a minimal WiVRn-compatible server (protocol of WiVRn v26.11, see third_party/wivrn/UPSTREAM.md)
 // behind the VrSession interface. Replaces WiVRn's Monado-bound server/driver with what a stream needs:
 // handshake (wivrn_connection.cpp), timesync (clock_offset.cpp), tracking_control, pose history, IDR handling
 // (idr_handler.cpp), shard/timing logic (video_encoder.cpp SendData).
@@ -67,7 +67,7 @@ struct WivrnConfig
 struct WivrnStats
 {
 	std::atomic<uint64_t> paired{0}, frames_sent{0}, idr_sent{0}, idr_requests{0}, feedback{0}, tracking{0}, timesync{0},
-	        bytes_sent{0}, audio_packets{0}, mic_packets{0}, haptics{0};
+	        bytes_sent{0}, audio_packets{0}, mic_packets{0}, haptics{0}, hand_tracking{0};
 	std::atomic<int64_t> last_encode_ns{0};
 	std::atomic<int64_t> last_feedback_decode_ns{0}; // received_from_decoder - received_first_packet, headset clock
 };

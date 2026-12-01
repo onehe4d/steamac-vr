@@ -33,6 +33,8 @@ enum vrl_type {
   VRL_INPUT = 7,     /* host -> vm: struct vrl_input, on change */
   VRL_HAPTICS = 8,   /* vm -> host: struct vrl_haptics */
   VRL_STATE = 9,     /* host -> vm: struct vrl_state, on connect/disconnect/refresh-rate change */
+  VRL_HAND = 10,     /* host -> vm: struct vrl_hand, per hand on new hand tracking data */
+  VRL_BODY = 11,     /* host -> vm: struct vrl_body, the whole body, once per frame */
 };
 
 /* SO_RCVBUF both ends set on the link socket (the macOS default for AF_UNIX datagrams is 4 KiB) */
@@ -149,6 +151,56 @@ struct vrl_haptics {
   struct vrl_header h;
   uint32_t hand; /* 0 left, 1 right */
   float duration_s, frequency, amplitude; /* frequency 0 = device default */
+};
+
+/* Optical hand tracking (XR_EXT_hand_tracking). The joints are in XrHandJointEXT order (palm, wrist, thumb
+ * metacarpal..tip, index metacarpal..tip, middle, ring, little) with OpenXR joint axes (-Z along the bone toward the
+ * fingertip, +Y out of the back of the hand), relative to the hand's grip pose at `time`: the guest places them on
+ * the grip pose it predicts for its frame. */
+#define VRL_HAND_JOINTS 26
+#define VRL_HAND_ACTIVE 1u /* the hand itself, not a controller, is this hand's input now */
+#define VRL_HAND_VALID 2u  /* joint[] holds a tracked sample */
+struct vrl_hand_joint {
+  float orientation[4]; /* x, y, z, w */
+  float position[3];    /* metres */
+  float radius;         /* metres */
+};
+struct vrl_hand {
+  struct vrl_header h;
+  int64_t time;  /* host time of the sample */
+  uint32_t hand; /* 0 left, 1 right */
+  uint32_t flags; /* VRL_HAND_* */
+  struct vrl_hand_joint joint[VRL_HAND_JOINTS];
+};
+
+/* Body tracking as SteamVR trackers (headset camera/IMU body tracking: WiVRn virtual trackers, one per body part, the
+ * user's choice of parts in `count`). The guest shows each as a generic tracker with the role's Vive tracker type
+ * (`vive_tracker_waist`, ...), which is how VRChat finds its full-body points. Poses are in stage space. */
+enum vrl_body_part {
+  VRL_BODY_CHEST,
+  VRL_BODY_LEFT_ELBOW,
+  VRL_BODY_RIGHT_ELBOW,
+  VRL_BODY_HIPS,
+  VRL_BODY_LEFT_KNEE,
+  VRL_BODY_RIGHT_KNEE,
+  VRL_BODY_LEFT_FOOT,
+  VRL_BODY_RIGHT_FOOT,
+  VRL_BODY_PARTS
+};
+struct vrl_body_tracker {
+  uint32_t part;  /* enum vrl_body_part */
+  uint32_t flags; /* VRL_POSE_* */
+  float orientation[4];
+  float position[3];
+  float lin_vel[3];
+  float ang_vel[3];
+};
+struct vrl_body {
+  struct vrl_header h;
+  int64_t time;   /* host time of the sample */
+  uint32_t count; /* trackers[j] for j < count; a part not named is not tracked */
+  uint32_t pad;
+  struct vrl_body_tracker tracker[VRL_BODY_PARTS];
 };
 
 #ifdef __APPLE__

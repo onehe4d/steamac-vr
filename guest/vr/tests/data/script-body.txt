@@ -1,0 +1,5 @@
+# vr-fakehost script for vr-testapp --body: eight trackers from frame 10, their poses lost at 60, back at 80, gone at 100
+10 body on
+60 body lost
+80 body on
+100 body off

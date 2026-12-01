@@ -10,6 +10,7 @@
 #include "pattern_server.h"
 #include "pattern/test_pattern.h"
 #include "session/clock.h"
+#include "session/hand_link.h"
 #include "wivrn/wivrn_session.h"
 
 #include <atomic>
@@ -236,6 +237,7 @@ int main()
 		CHECK(r.display_time_offset_ms > -20 and r.display_time_offset_ms < 100);
 		CHECK(srv.session.stats().idr_requests >= 1);
 		CHECK(srv.session.stats().tracking > 0);
+		CHECK(not r.hands_requested); // the headset offers no hand tracking
 		srv.wait_disconnect();
 
 		// 2. wrong protocol version is refused like WiVRn does
@@ -411,6 +413,132 @@ int main()
 		// an audio format the bridge cannot serve (50 Hz: 0-frame packets) is not taken: no audio stream at all
 		auto slow = run_fake_headset({.port = srv.session.port(), .frames = 5, .speaker_channels = 2, .speaker_rate = 50});
 		CHECK(slow.error.empty() and not slow.got_audio_description);
+	}
+	{
+		// Optical hand tracking: a headset that offers it is asked for both hands' joints. Its hand_tracking packets reach
+		// the listener in the tracking space, the left hand (hand interaction profile) as a hand and the right one (a
+		// controller, no joints) not; relative to the grip pose at their time (to_vrl_hand, what VrPipeline sends the
+		// guest) the joints are the ones the headset measured.
+		struct Hands : SessionListener
+		{
+			VrSession * session = nullptr;
+			std::mutex m;
+			std::vector<HandTracking> got;
+			std::optional<vrl_hand> left; // the newest valid left sample, grip-relative
+			std::optional<HeadsetInfo> info;
+			std::vector<BodyTrackerPose> body; // the newest body sample
+			void on_connected(const HeadsetInfo & h) override
+			{
+				std::lock_guard l(m);
+				info = h;
+			}
+			void on_body_tracking(std::span<const BodyTrackerPose> t) override
+			{
+				std::lock_guard l(m);
+				body.assign(t.begin(), t.end());
+			}
+			void on_hand_tracking(const HandTracking & h) override
+			{
+				std::lock_guard l(m);
+				got.push_back(h);
+				if (h.hand == 0 and h.valid)
+					left = to_vrl_hand(h, session->pose_at(Device::left_grip, h.time), hand_input_active(false, h));
+			}
+		} hands;
+		Server srv({.encryption = WivrnConfig::Encryption::disabled}, nullptr, &hands);
+		hands.session = &srv.session;
+		auto r = run_fake_headset({.port = srv.session.port(), .frames = 40, .hands = true, .body = FakeHeadsetOptions::Body::meta});
+		CHECK(r.error.empty());
+		CHECK(r.hands_requested);
+		CHECK(r.hand_packets > 20);
+		CHECK(r.body_requested);
+		CHECK(r.body_packets > 20);
+		srv.wait_disconnect();
+		std::lock_guard l(hands.m);
+		int left = 0, right = 0;
+		for (auto & h: hands.got)
+		{
+			if (h.hand == 0)
+				left += h.valid and not h.controller;
+			else
+				right += not h.valid and h.controller;
+		}
+		printf("hands: %zu samples, left tracked %d, right on its controller %d\n", hands.got.size(), left, right);
+		CHECK(left > 10 and right > 10 and left + right == int(hands.got.size()));
+		CHECK(srv.session.stats().hand_tracking == uint64_t(hands.got.size()));
+		// the FOV the game is given at connect is the headset's, from its first tracking views (WiVRn v26.11 sends it
+		// nowhere else), not the fallback
+		REQUIRE(hands.info);
+		const FakeHeadsetOptions defaults;
+		for (int e = 0; e < 2; ++e)
+			CHECK(hands.info->fov[e].left == defaults.fov[e][0] and hands.info->fov[e].right == defaults.fov[e][1] and
+			      hands.info->fov[e].up == defaults.fov[e][2] and hands.info->fov[e].down == defaults.fov[e][3]);
+		// body tracking: the headset's 84-joint body lands as eight trackers, one per body part, at the joints' spots
+		CHECK(hands.info->body_tracking);
+		REQUIRE(hands.body.size() == 8);
+		for (int part = 0; part < 8; ++part)
+		{
+			const auto & t = hands.body[part];
+			auto p = fake_body_joint(part);
+			printf("body %d: part %d at %.2f %.2f %.2f\n", part, int(t.part), t.pose.position[0], t.pose.position[1],
+			       t.pose.position[2]);
+			CHECK(int(t.part) == part and t.orientation_valid and t.position_valid);
+			CHECK(std::abs(t.pose.position[0] - p[0]) < 2e-3f and std::abs(t.pose.position[1] - (1 + p[1])) < 2e-3f and
+			      std::abs(t.pose.position[2] - p[2]) < 2e-3f);
+		}
+		REQUIRE(hands.left);
+		const vrl_hand & m = *hands.left;
+		CHECK(m.h.type == VRL_HAND and m.h.size == sizeof m and m.hand == 0);
+		CHECK(m.flags == (VRL_HAND_ACTIVE | VRL_HAND_VALID));
+		for (int i = 0; i < VRL_HAND_JOINTS; ++i)
+		{
+			auto p = fake_hand_joint(i);
+			const auto & j = m.joint[i];
+			CHECK(std::abs(j.position[0] - p[0]) < 2e-3f and std::abs(j.position[1] - p[1]) < 2e-3f and
+			      std::abs(j.position[2] - p[2]) < 2e-3f);
+			float s = std::sin(float(M_PI) / 4), c = std::cos(float(M_PI) / 4);
+			float dot = i == 3 ? j.orientation[0] * s + j.orientation[3] * c : j.orientation[3];
+			CHECK(std::abs(std::abs(dot) - 1) < 3e-3f);
+			CHECK(std::abs(j.radius - 0.005f) < 1e-6f);
+		}
+		// The other body sources and the user's choice of parts: Pico's BD body (24 joints in the tracking space), the
+		// FB set (70 joints, no knees or feet), and a mask that keeps only some parts.
+		struct BodyCase
+		{
+			FakeHeadsetOptions::Body kind;
+			uint32_t parts;
+			std::vector<BodyPart> want;
+		};
+		const BodyCase cases[] = {
+		        {FakeHeadsetOptions::Body::bd, ~0u,
+		         {BodyPart::chest, BodyPart::left_elbow, BodyPart::right_elbow, BodyPart::hips, BodyPart::left_knee,
+		          BodyPart::right_knee, BodyPart::left_foot, BodyPart::right_foot}},
+		        {FakeHeadsetOptions::Body::fb, ~0u,
+		         {BodyPart::chest, BodyPart::left_elbow, BodyPart::right_elbow, BodyPart::hips}},
+		        {FakeHeadsetOptions::Body::meta, (1u << 0) | (1u << 6), {BodyPart::chest, BodyPart::left_foot}},
+		};
+		for (const auto & c: cases)
+		{
+			Hands h;
+			Server s2({.encryption = WivrnConfig::Encryption::disabled}, nullptr, &h);
+			h.session = &s2.session;
+			auto r2 = run_fake_headset({.port = s2.session.port(), .frames = 25, .body = c.kind, .body_parts = c.parts});
+			CHECK(r2.error.empty() and r2.body_requested and r2.body_packets > 10);
+			s2.wait_disconnect();
+			std::lock_guard l(h.m);
+			printf("body case %d: %zu trackers\n", int(c.kind), h.body.size());
+			REQUIRE(h.body.size() == c.want.size());
+			for (size_t k = 0; k < c.want.size(); ++k)
+			{
+				int part = int(c.want[k]);
+				auto p = fake_body_joint(part);
+				CHECK(int(h.body[k].part) == part);
+				CHECK(std::abs(h.body[k].pose.position[0] - p[0]) < 2e-3f and
+				      std::abs(h.body[k].pose.position[1] - (1 + p[1])) < 2e-3f and
+				      std::abs(h.body[k].pose.position[2] - p[2]) < 2e-3f);
+			}
+		}
+
 	}
 	return test_result("loopback");
 }

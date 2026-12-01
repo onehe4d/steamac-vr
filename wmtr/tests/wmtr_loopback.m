@@ -333,6 +333,52 @@ static void test_vr_query(struct wmtr_vr *vr, int host_fd) {
   union { struct vrl_header h; struct vrl_haptics hx; uint8_t raw[1024]; } u;
   CHECK(vr_next(host_fd, VRL_HAPTICS, &u, sizeof u) && u.hx.hand == 1 && u.hx.duration_s == 0.05f && u.hx.amplitude == 0.75f,
         "VRL_HAPTICS not sent");
+  /* hand tracking: nothing from the host yet, then the newest VRL_HAND per hand */
+  struct svr_hands_req hdq = {{SVR_HANDS, sizeof hdq}};
+  static struct svr_hands_rep hdr;
+  CHECK(wmtr_vr_call(&hdq, sizeof hdq, &hdr, sizeof hdr) == 0 && hdr.h.op == SVR_HANDS && hdr.h.size == sizeof hdr &&
+        !hdr.hand[0].flags && !hdr.hand[1].flags && hdr.host_now > 0, "hands before any VRL_HAND");
+  static struct vrl_hand hand;
+  memset(&hand, 0, sizeof hand);
+  hand.h = (struct vrl_header){VRL_HAND, sizeof hand};
+  hand.time = t0;
+  hand.hand = 1;
+  hand.flags = VRL_HAND_ACTIVE | VRL_HAND_VALID;
+  for (int i = 0; i < VRL_HAND_JOINTS; i++) {
+    hand.joint[i].orientation[3] = 1;
+    hand.joint[i].position[2] = -0.01f * (float)i;
+    hand.joint[i].radius = 0.004f;
+  }
+  send(host_fd, &hand, sizeof hand, 0);
+  hand.time = t0 + 1;
+  hand.joint[25].position[2] = -1; /* a newer sample replaces it */
+  send(host_fd, &hand, sizeof hand, 0);
+  CHECK(wmtr_vr_call(&hdq, sizeof hdq, &hdr, sizeof hdr) == 0 && !hdr.hand[0].flags &&
+        hdr.hand[1].flags == (SVR_HAND_ACTIVE | SVR_HAND_VALID) && hdr.hand[1].time == t0 + 1 &&
+        hdr.hand[1].joint[3].position[2] == -0.03f && hdr.hand[1].joint[25].position[2] == -1 &&
+        hdr.hand[1].joint[0].radius == 0.004f, "hands from VRL_HAND");
+  /* body tracking: nothing from the host yet, then the newest VRL_BODY */
+  struct svr_body_req bq = {{SVR_BODY, sizeof bq}};
+  static struct svr_body_rep br;
+  CHECK(wmtr_vr_call(&bq, sizeof bq, &br, sizeof br) == 0 && br.h.op == SVR_BODY && br.h.size == sizeof br && !br.count,
+        "body before any VRL_BODY");
+  static struct vrl_body body;
+  memset(&body, 0, sizeof body);
+  body.h = (struct vrl_header){VRL_BODY, sizeof body};
+  body.time = t0;
+  body.count = 3;
+  for (uint32_t k = 0; k < body.count; k++) {
+    body.tracker[k].part = k == 0 ? VRL_BODY_HIPS : k == 1 ? VRL_BODY_LEFT_FOOT : VRL_BODY_RIGHT_FOOT;
+    body.tracker[k].flags = VRL_POSE_VALID | VRL_POSE_TRACKED;
+    body.tracker[k].orientation[3] = 1;
+    static const float y[3] = {1.0f, 0.7f, 0.4f};
+    body.tracker[k].position[1] = y[k];
+  }
+  send(host_fd, &body, sizeof body, 0);
+  CHECK(wmtr_vr_call(&bq, sizeof bq, &br, sizeof br) == 0 && br.count == 3 && br.tracker[0].part == SVR_BODY_HIPS &&
+        br.tracker[1].part == SVR_BODY_LEFT_FOOT && br.tracker[2].part == SVR_BODY_RIGHT_FOOT &&
+        br.tracker[2].position[1] == 0.4f && br.tracker[0].flags == (SVR_POSE_VALID | SVR_POSE_TRACKED),
+        "body from VRL_BODY");
   struct svr_hdr bogus = {77, sizeof bogus};
   CHECK(wmtr_vr_call(&bogus, sizeof bogus, &ack, sizeof ack) != 0, "unknown op accepted");
   struct wmtr_vr_stats s; wmtr_vr_get_stats(vr, &s);

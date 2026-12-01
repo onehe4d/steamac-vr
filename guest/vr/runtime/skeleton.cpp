@@ -58,6 +58,35 @@ void metacarpal(int hand, Quat q, float length, vr::VRBoneTransform_t &t) {
   if (hand) o = Quat{-o.w, o.z, -o.y, o.x};
   put(t, o, hand ? -p[0] : p[0], p[1], p[2]);
 }
+
+// A bone's axes are its OpenXR joint's axes turned by these (bone frame = joint frame * turn), per hand.
+// OpenXR joints (XR_EXT_hand_tracking): -Z along the bone toward the tip, +Y out of the back of the hand, X = Y x Z.
+// Fingers here: left +X toward the tip, +Y toward the palm, +Z = -X(joint); right, the mirror image, +X toward the
+// wrist (bones lie along -X, see bone()), +Y out of the back, +Z = -X(joint). The wrist is turned against the fingers
+// as metacarpal() says. The same turns as ALVR's conversion (alvr/server_openvr/src/tracking.rs, MIT); the unit tests
+// check them against hand_pose()'s open hand.
+const float kH = 0.70710678f;
+const Quat kFingerTurn[2] = {Quat{kH, 0, -kH, 0}, Quat{0, -kH, 0, kH}};
+const Quat kWristTurn[2] = {Quat{kH, kH, 0, 0}, Quat{kH, -kH, 0, 0}};
+
+Quat qconj(Quat q) { return Quat{-q.x, -q.y, -q.z, q.w}; }
+
+void joint_dir(const svr_hand_joint *j, int from, int to, float out[3]) {
+  float n = 0;
+  for (int i = 0; i < 3; i++) {
+    out[i] = j[to].position[i] - j[from].position[i];
+    n += out[i] * out[i];
+  }
+  n = std::sqrt(n);
+  for (int i = 0; i < 3; i++) out[i] = n > 1e-6f ? out[i] / n : 0;
+}
+
+float angle_between(const float a[3], const float b[3]) {
+  float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  return std::acos(d < -1 ? -1 : d > 1 ? 1 : d);
+}
+
+float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 }  // namespace
 
 int hand_bone_parent(int bone) { return bone >= 0 && bone < kHandBoneCount ? kParent[bone] : -1; }
@@ -132,6 +161,59 @@ void hand_reference_pose(int hand, vr::EVRSkeletalReferencePose pose, vr::VRBone
       hand_limit_curls(vr::VRSkeletalMotionRange_WithoutController, zero, curl);
   }
   hand_pose(hand, curl, zero, out);
+}
+
+void hand_pose_from_joints(int hand, const svr_hand_joint joints[SVR_HAND_JOINTS], vr::VRBoneTransform_t out[kHandBoneCount]) {
+  static_assert(SVR_HAND_JOINTS == kBonePinky4 + 1, "joints 1..25 are bones 1..25");
+  hand = hand ? 1 : 0;
+  // model space (relative to the root, the base pose the joints are given in)
+  Quat mq[kHandBoneCount];
+  float mp[kHandBoneCount][3] = {};
+  for (int b = kBoneWrist; b <= kBonePinky4; b++) {
+    const svr_hand_joint &j = joints[b];
+    Quat q = qnorm(Quat{j.orientation[0], j.orientation[1], j.orientation[2], j.orientation[3]});
+    mq[b] = qnorm(qmul(q, b == kBoneWrist ? kWristTurn[hand] : kFingerTurn[hand]));
+    for (int i = 0; i < 3; i++) mp[b][i] = j.position[i];
+  }
+  put(out[kBoneRoot], Quat{}, 0, 0, 0);
+  for (int b = kBoneWrist; b <= kBonePinky4; b++) {
+    int p = kParent[b];
+    Quat inv = qconj(mq[p]);
+    float d[3] = {mp[b][0] - mp[p][0], mp[b][1] - mp[p][1], mp[b][2] - mp[p][2]}, l[3];
+    qrot(inv, d, l);
+    put(out[b], qnorm(qmul(inv, mq[b])), l[0], l[1], l[2]);
+  }
+  const int last_knuckle[5] = {kBoneThumb2, kBoneIndex3, kBoneMiddle3, kBoneRing3, kBonePinky3};
+  for (int f = 0; f < 5; f++) {
+    int b = last_knuckle[f];
+    put(out[kBoneAuxThumb + f], mq[b], mp[b][0], mp[b][1], mp[b][2]);
+  }
+}
+
+void hand_summary_from_joints(const svr_hand_joint joints[SVR_HAND_JOINTS], float curl[5], float splay[4]) {
+  // curl: the bend summed over a digit's knuckles, scaled as hand_pose() bends them (fingers 10 deg open .. 260 deg
+  // in a fist, thumb 0 .. 180 deg)
+  float a[3], b[3], c[3], d[3];
+  joint_dir(joints, kBoneThumb0, kBoneThumb1, a);
+  joint_dir(joints, kBoneThumb1, kBoneThumb2, b);
+  joint_dir(joints, kBoneThumb2, kBoneThumb3, c);
+  curl[0] = clamp01((angle_between(a, b) + angle_between(b, c)) / (180 * kDeg));
+  for (int f = 0; f < 4; f++) {
+    int m = kBoneIndex0 + f * 5;
+    joint_dir(joints, m, m + 1, a);
+    joint_dir(joints, m + 1, m + 2, b);
+    joint_dir(joints, m + 2, m + 3, c);
+    joint_dir(joints, m + 3, m + 4, d);
+    float bend = angle_between(a, b) + angle_between(b, c) + angle_between(c, d);
+    curl[f + 1] = clamp01((bend - 10 * kDeg) / (250 * kDeg));
+  }
+  // splay: the angle between neighbouring digits' first phalanges (thumb-index over 60 deg, fingers over 30 deg)
+  for (int s = 0; s < 4; s++) {
+    int first = s ? kBoneIndex1 + (s - 1) * 5 : kBoneThumb1, second = kBoneIndex1 + s * 5;
+    joint_dir(joints, first, first + 1, a);
+    joint_dir(joints, second, second + 1, b);
+    splay[s] = clamp01(angle_between(a, b) / ((s ? 30 : 60) * kDeg));
+  }
 }
 
 void hand_to_model_space(const vr::VRBoneTransform_t in[kHandBoneCount], vr::VRBoneTransform_t out[kHandBoneCount]) {

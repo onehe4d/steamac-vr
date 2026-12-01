@@ -55,9 +55,14 @@ every interface method. It answers `IVRSystem`, `IVRCompositor`, `IVRInput`, `IV
   `dpad` (click or touch `sub_mode`), `scalar_constant`, `force_sensor`, `grab` (0.7 on / 0.6 off), `toggle_button`.
   Action sets: only the active ones are evaluated; actions report `bChanged`, `fUpdateTime` and the origin hand;
   `ulRestrictToDevice` works per hand.
-* Poses: `pose/raw`, `base`, `handgrip` → grip; `pose/tip` → aim. Skeletal actions report finger curls in
-  `GetSkeletalSummaryData` (trigger → index, grip → middle/ring/pinky, any thumb touch → thumb). Full bone transforms
-  are not produced yet.
+* Poses: `pose/raw`, `base`, `handgrip` → grip; `pose/tip` → aim. Skeletal actions on a controller
+  (`VRSkeletalTracking_Estimated`): bones and `GetSkeletalSummaryData` curls from its inputs (trigger → index, grip →
+  middle/ring/pinky, any thumb touch → thumb). On a tracked hand (optical hand tracking, `SVR_HANDS`; controller put
+  down): `VRSkeletalTracking_Full`, bones and summary from the headset's 26 joints, its own device (3 left, 4 right,
+  controller type `steamac_hand`) instead of the controller's, no controller input (docs/vr-interfaces.md section 4).
+* Body tracking: eight generic trackers (devices 5..12) with the body parts' Vive tracker roles
+  (`Prop_ControllerType_String` `vive_tracker_waist`, ...) and the same roles in SteamVR's `trackers` settings
+  section, from the host's `SVR_BODY` (docs/vr-interfaces.md section 4).
 * Haptics: `TriggerHapticVibrationAction` and the legacy `TriggerHapticPulse` go to the host as `VRL_HAPTICS`.
 * Legacy `GetControllerState` is filled from the same input snapshot.
 * Input values arrive as one table per hand (`enum svr_input` in `guest/vr/include/steamac_vr_guest.h`, mirrored by
@@ -75,7 +80,7 @@ guest/vr/build-sniper.sh                     # release build in the Steam Runtim
 | test | checks |
 |---|---|
 | `unit_tests` | JSON reader (escapes, BOM, comments, errors); binding parsing; toggle, grab hysteresis, dpad, trigger thresholds, inactive sets; pose extrapolation forwards and backwards, matrices, projection |
-| `run_e2e.sh` | `vr-fakehost` (90 Hz pacing, synthetic head/hand motion, frame-keyed input script `tests/data/script.txt`) + `vr-testapp`, which loads `vrclient.so` the way Proton does and runs 150 frames: interfaces and versions, render size, projection, eye transforms, device classes, activation events, properties, frame pacing (no skipped frames), head yaw consistent with the motion model, 100 ms prediction, actions pressed/released in the scripted windows, `bChanged` exactly twice, per-hand restriction, pose actions (grip and aim), skeleton summary, legacy controller state, both eyes submitted per frame. The fake host checks every submit against the frame it issued (frame id, display time, eye poses centred on that frame's head pose and one IPD apart) and that the haptic event reached the right hand only. Run for both controller families. |
+| `run_e2e.sh` | `vr-fakehost` (90 Hz pacing, synthetic head/hand motion, frame-keyed input script `tests/data/script.txt`) + `vr-testapp`, which loads `vrclient.so` the way Proton does and runs 150 frames: interfaces and versions, render size, projection, eye transforms, device classes, activation events, properties, frame pacing (no skipped frames), head yaw consistent with the motion model, 100 ms prediction, actions pressed/released in the scripted windows, `bChanged` exactly twice, per-hand restriction, pose actions (grip and aim), skeleton summary, legacy controller state, both eyes submitted per frame. The fake host checks every submit against the frame it issued (frame id, display time, eye poses centred on that frame's head pose and one IPD apart) and that the haptic event reached the right hand only. Run for both controller families. Body tracking (`--body`, `tests/data/script-body.txt`): eight generic trackers with their roles, poses and heights, roles read back through `IVRSettings`, activation/deactivation as the body appears and goes, and no controller state on them. Hand tracking (`--hands`, `tests/data/script-hands.txt`): the left controller is put down and the hand tracked open, as a fist and out of view, then the controller is picked up: tracking level, devices and roles, origin device, no controller input while the hand is the input, summary curls, bone positions, role-change events. |
 | `wmtr/tests/wmtr_loopback` (macOS) | the executor side: `WMTR_CTL_VR_QUERY` through the ring before any host state (local cadence), after `VRL_STATE`/`VRL_TIMING`/`VRL_POSES`/`VRL_INPUT`, the cadence after the pacer's frame, haptics → `VRL_HAPTICS`, an unknown request refused |
 
 The same `vr-fakehost`/`vr-testapp` pair runs in the VM guest under FEX (`STEAMAC_VR_SOCKET` selects the socket

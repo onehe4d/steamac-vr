@@ -83,4 +83,27 @@ STEAMAC_VR_SOCKET=$sock "$out/vr-testapp" "$out/runtime" "$here/data" --divisor 
 wait $fh
 grep -q '"ok":false' "$log" && { grep '"ok":false' "$log" | head -3; echo "FAIL e2e (pacer): bad submit"; exit 1; }
 echo "e2e (pacer 2): $(grep '"ev":"summary"' "$log")"
+# optical hand tracking: the left controller is put down and the hand tracked (open, fist, out of view), then the
+# controller is picked up again; the tracked hand is its own device with a full skeleton
+sock=$tmp/vr-hands.sock log=$tmp/host-hands.log
+"$out/vr-fakehost" --socket "$sock" --script "$here/data/script-hands.txt" --log "$log" --once &
+fh=$!
+i=0
+while [ ! -S "$sock" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+STEAMAC_VR_SOCKET=$sock STEAMAC_VR_LOG=1 "$out/vr-testapp" "$out/runtime" "$here/data" --hands 2>"$tmp/app-hands.err" || {
+  cat "$tmp/app-hands.err"; echo "FAIL e2e (hands)"; exit 1; }
+wait $fh
+grep -q 'left hand: tracked hand (skeletal tracking full)' "$tmp/app-hands.err" ||
+  { cat "$tmp/app-hands.err"; echo "FAIL e2e (hands): no switch to the tracked hand logged"; exit 1; }
+echo "e2e (hands): $(grep '"ev":"summary"' "$log")"
+# body tracking as SteamVR trackers: eight generic trackers with Vive tracker roles, then gone
+sock=$tmp/vr-body.sock log=$tmp/host-body.log
+"$out/vr-fakehost" --socket "$sock" --script "$here/data/script-body.txt" --log "$log" --once &
+fh=$!
+i=0
+while [ ! -S "$sock" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+STEAMAC_VR_SOCKET=$sock "$out/vr-testapp" "$out/runtime" "$here/data" --body 2>"$tmp/app-body.err" || {
+  cat "$tmp/app-body.err"; echo "FAIL e2e (body)"; exit 1; }
+wait $fh
+echo "e2e (body): $(grep '"ev":"summary"' "$log")"
 echo "PASS e2e"

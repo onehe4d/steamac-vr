@@ -24,6 +24,7 @@ private:
 };
 
 Pose multiply(const Pose & a, const Pose & b); // a * b: b expressed in a's frame
+Pose inverse(const Pose & a);                  // multiply(inverse(a), b): b relative to a
 std::array<float, 4> slerp(std::array<float, 4> a, std::array<float, 4> b, float t);
 std::array<float, 3> rotate(const std::array<float, 4> & q, const std::array<float, 3> & v);
 } // namespace vrhost

@@ -80,7 +80,7 @@ struct HeadsetInfo
 	float preferred_refresh_rate = 0;
 	std::array<Fov, 2> fov;
 	std::vector<Codec> codecs; // most preferred first
-	bool hand_tracking = false, eye_gaze = false;
+	bool hand_tracking = false, body_tracking = false, eye_gaze = false;
 	std::string name;
 	std::optional<AudioFormat> speaker, microphone; // absent: the headset has none
 	// Encoder input and rate the adapter negotiated (A2). max_bitrate_bps: the protocol's ceiling (0 = none known);
@@ -94,6 +94,48 @@ struct HeadsetInfo
 struct TrackedPose
 {
 	Device device;
+	ns time;
+	Pose pose;
+	std::array<float, 3> linear_velocity{}, angular_velocity{};
+	bool orientation_valid = false, position_valid = false;
+};
+
+// Optical hand tracking (XR_EXT_hand_tracking) of one hand: joints in XrHandJointEXT order (palm, wrist, thumb
+// metacarpal..tip, index metacarpal..tip, middle, ring, little), tracking (stage) space, OpenXR joint axes (-Z along
+// the bone toward the fingertip, +Y out of the back of the hand).
+constexpr size_t hand_joint_count = 26;
+struct HandJoint
+{
+	Pose pose;
+	float radius = 0; // metres
+};
+struct HandTracking
+{
+	int hand = 0; // 0 left, 1 right
+	ns time = 0;
+	bool valid = false;      // joints hold a tracked sample (false: the headset does not see the hand)
+	bool controller = false; // the headset's current input for this hand is a controller, not the hand
+	std::array<HandJoint, hand_joint_count> joints{};
+};
+
+// Body tracking as SteamVR trackers: one per body part (VRChat's full-body points; the headset's body tracking gives
+// them, the user chooses which parts become trackers). The guest shows each as a generic tracker with the part's Vive
+// tracker type.
+enum class BodyPart : uint8_t
+{
+	chest,
+	left_elbow,
+	right_elbow,
+	hips, // VRChat's "waist"
+	left_knee,
+	right_knee,
+	left_foot,
+	right_foot,
+	count,
+};
+struct BodyTrackerPose
+{
+	BodyPart part;
 	ns time;
 	Pose pose;
 	std::array<float, 3> linear_velocity{}, angular_velocity{};
@@ -153,6 +195,11 @@ public:
 	virtual void on_disconnected() {}
 	virtual void on_tracking(std::span<const TrackedPose>) {}
 	virtual void on_input(std::span<const InputValue>) {}
+	// One hand's joints, each time the headset sends them (only from headsets with HeadsetInfo::hand_tracking).
+	virtual void on_hand_tracking(const HandTracking &) {}
+	// The body's trackers, once per sample (only from headsets with HeadsetInfo::body_tracking): the parts the user
+	// enabled, with poses valid or not (a part the headset sees is listed with its flags).
+	virtual void on_body_tracking(std::span<const BodyTrackerPose>) {}
 	virtual void on_refresh_rate(float hz) {}
 	// The session changed FrameTiming::render_divisor (A1): frames now span this many display periods.
 	virtual void on_render_rate(uint32_t render_divisor) {}

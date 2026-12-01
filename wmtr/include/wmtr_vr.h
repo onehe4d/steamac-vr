@@ -22,8 +22,9 @@ void wmtr_vr_destroy(struct wmtr_vr *vr);
 int wmtr_vr_submit(struct wmtr_vr *vr, const struct WMTVRSubmitInfo *info);
 
 /* WMTR_CTL_VR_QUERY: `buf` holds one request of the guest VR protocol (guest/vr/include/steamac_vr_guest.h:
- * SVR_HELLO, SVR_FRAME, SVR_HAPTIC) in `size` bytes and is overwritten with the reply. Answered from the newest
- * VRL_STATE/VRL_TIMING/VRL_POSES/VRL_INPUT the host sent, without waiting; SVR_HAPTIC becomes VRL_HAPTICS.
+ * SVR_HELLO, SVR_FRAME, SVR_HAPTIC, SVR_HANDS, SVR_BODY) in `size` bytes and is overwritten with the reply. Answered
+ * from the newest VRL_STATE/VRL_TIMING/VRL_POSES/VRL_INPUT/VRL_HAND/VRL_BODY the host sent, without waiting; SVR_HAPTIC
+ * becomes VRL_HAPTICS.
  * vr == NULL (no VR host attached) answers HELLO with connected = 0. Returns an NTSTATUS. */
 int wmtr_vr_query(struct wmtr_vr *vr, void *buf, uint32_t size);
 

@@ -386,6 +386,55 @@ int main()
 				auto fr = guest_frame();
 				return fr.connected and fr.input[1][SVR_IN_TRIGGER_VALUE] == 0.75f;
 			}));
+			// optical hand tracking: the left hand, tracked without a controller, reaches the guest as that hand's input
+			// with the joints relative to its grip pose; the right hand holds its controller (WiVRn hand_tracking ->
+			// WivrnSession -> VrPipeline -> VRL_HAND -> SVR_HANDS), also for the new context
+			auto guest_hands = [&] {
+				svr_hands_rep hr{};
+				reinterpret_cast<svr_hands_req &>(hr) = {{SVR_HANDS, sizeof(svr_hands_req)}};
+				CHECK(wmtr_vr_query(vr, &hr, sizeof hr) == 0 and hr.h.op == SVR_HANDS and hr.h.size == sizeof hr);
+				return hr;
+			};
+			CHECK(wait_until([&] {
+				auto hr = guest_hands();
+				return hr.hand[0].flags == (SVR_HAND_ACTIVE | SVR_HAND_VALID) and hr.hand[1].flags == 0;
+			}));
+			// body tracking: the headset's body reaches the guest as eight trackers with the parts' roles
+			auto guest_body = [&] {
+				static svr_body_rep br;
+				reinterpret_cast<svr_body_req &>(br) = {{SVR_BODY, sizeof(svr_body_req)}};
+				CHECK(wmtr_vr_query(vr, &br, sizeof br) == 0 and br.h.op == SVR_BODY and br.h.size == sizeof br);
+				return br;
+			};
+			CHECK(wait_until([&] { return guest_body().count == SVR_BODY_PARTS; }));
+			{
+				auto br = guest_body();
+				int bad = 0;
+				for (uint32_t k = 0; k < br.count; ++k)
+				{
+					auto p = fake_body_joint(int(br.tracker[k].part));
+					bad += std::abs(br.tracker[k].position[0] - p[0]) > 2e-3f or
+					       std::abs(br.tracker[k].position[1] - (1 + p[1])) > 2e-3f or
+					       std::abs(br.tracker[k].position[2] - p[2]) > 2e-3f or
+					       (br.tracker[k].flags & SVR_POSE_VALID) == 0;
+				}
+				printf("guest body: %u trackers, %d off their joints\n", br.count, bad);
+				CHECK(bad == 0);
+			}
+			{
+				auto hr = guest_hands();
+				int off = 0;
+				for (int i = 0; i < SVR_HAND_JOINTS; ++i)
+				{
+					auto p = fake_hand_joint(i);
+					for (int k = 0; k < 3; ++k)
+						off += std::abs(hr.hand[0].joint[i].position[k] - p[k]) > 2e-3f;
+				}
+				printf("guest hands: left flags %u, %d joint coordinates off, sample %.1f ms old\n", hr.hand[0].flags, off,
+				       (hr.host_now - hr.hand[0].time) / 1e6);
+				CHECK(off == 0 and std::abs(hr.hand[0].joint[7].radius - 0.005f) < 1e-6f);
+				CHECK(hr.host_now - hr.hand[0].time < 500'000'000);
+			}
 
 			union
 			{
@@ -431,7 +480,7 @@ int main()
 
 		// 1. stream size = eye size: identity foveation, frame numbers readable after the full path
 		std::this_thread::sleep_for(std::chrono::milliseconds(400)); // the game runs a while before any headset
-		auto r = run_fake_headset({.port = session.port(), .frames = frames, .eye_width = uint16_t(src_w), .eye_height = uint16_t(src_h), .pin = "271828", .on_decoded = on_decoded});
+		auto r = run_fake_headset({.port = session.port(), .frames = frames, .eye_width = uint16_t(src_w), .eye_height = uint16_t(src_h), .pin = "271828", .on_decoded = on_decoded, .hands = true, .body = FakeHeadsetOptions::Body::meta});
 		printf("identity: handshake=%s decoded=%d/%d mismatch=%d/%d idr=%d/%d view_info_ok=%d error='%s'\n",
 		       r.handshake_state.c_str(), r.decoded[0], r.decoded[1], r.index_mismatch[0], r.index_mismatch[1], r.idr[0], r.idr[1],
 		       r.view_info_ok, r.error.c_str());
@@ -488,6 +537,12 @@ int main()
 				return wmtr_vr_query(vr, &fr, sizeof fr) == 0 and not fr.connected and fr.input[1][SVR_IN_TRIGGER_VALUE] == 0;
 			}));
 			CHECK(not session.connected());
+			svr_hands_rep hr{};
+			reinterpret_cast<svr_hands_req &>(hr) = {{SVR_HANDS, sizeof(svr_hands_req)}};
+			CHECK(wmtr_vr_query(vr, &hr, sizeof hr) == 0 and hr.hand[0].flags == 0 and hr.hand[1].flags == 0); // no hands either
+			svr_body_rep br{};
+			reinterpret_cast<svr_body_req &>(br) = {{SVR_BODY, sizeof(svr_body_req)}};
+			CHECK(wmtr_vr_query(vr, &br, sizeof br) == 0 and br.count == 0); // and no body
 		}
 		{
 			std::lock_guard l(m);

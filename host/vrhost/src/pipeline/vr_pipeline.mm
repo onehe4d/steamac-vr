@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #include "vr_pipeline.h"
 #include "session/clock.h"
+#include "session/hand_link.h"
 #include "vrlink.h"
 #include "wivrn/input_map.h"
 #include <algorithm>
@@ -167,6 +168,13 @@ void VrPipeline::send_state(bool connected)
 void VrPipeline::on_connected(const HeadsetInfo & h)
 {
 	refresh = h.preferred_refresh_rate;
+	{
+		std::lock_guard l(hand_mutex);
+		memset(hand_no_grip_logged, 0, sizeof hand_no_grip_logged);
+	}
+	printf("[vrhost] headset hand tracking: %s, body tracking: %s\n", h.hand_tracking ? "available" : "not offered",
+	       h.body_tracking ? "available" : "not offered");
+	fflush(stdout);
 	send_state(true);
 }
 
@@ -179,6 +187,109 @@ void VrPipeline::on_disconnected()
 	}
 	send_state(false);
 	send_input();
+	{
+		std::lock_guard lb(body_mutex);
+		body = vrl_body{};
+		body.h = {VRL_BODY, sizeof body};
+		send_body_locked();
+	}
+	std::lock_guard l(hand_mutex); // after the body lock, as in on_message
+	for (int i = 0; i < 2; i++)
+	{
+		hands[i] = vrl_hand{};
+		hands[i].h = {VRL_HAND, sizeof hands[i]};
+		hands[i].hand = uint32_t(i);
+		hands[i].time = now_ns();
+		hand_active[i] = false;
+	}
+	send_hands_locked();
+}
+
+void VrPipeline::send_hands_locked()
+{
+	for (auto & m: hands)
+		if (m.h.type)
+			server->send(&m, sizeof m);
+}
+
+void VrPipeline::on_hand_tracking(const HandTracking & ht)
+{
+	if (ht.hand != 0 and ht.hand != 1)
+		return;
+	std::optional<TrackedPose> grip;
+	if (ht.valid)
+		grip = session.pose_at(ht.hand ? Device::right_grip : Device::left_grip, ht.time);
+	std::lock_guard l(hand_mutex);
+	bool was = hand_active[ht.hand];
+	bool active = hand_active[ht.hand] = hand_input_active(was, ht);
+	vrl_hand m = to_vrl_hand(ht, grip, active);
+	const char * side = ht.hand ? "right" : "left";
+	if (active != was)
+		printf("[vrhost] %s hand: %s\n", side, active ? "tracked hand (no controller)" : "controller");
+	bool no_grip = ht.valid and not(m.flags & VRL_HAND_VALID);
+	if (no_grip and not hand_no_grip_logged[ht.hand])
+	{
+		hand_no_grip_logged[ht.hand] = true;
+		printf("[vrhost] %s hand: joints without a grip pose from the headset, hand not shown\n", side);
+	}
+	if (active != was or no_grip)
+		fflush(stdout);
+	hands[ht.hand] = m;
+	server->send(&m, sizeof m);
+}
+
+// The guest's body part ids must be vrl_body_part's order (the runtime maps a part to its device by index).
+static uint32_t vrl_part(BodyPart p)
+{
+	switch (p)
+	{
+		case BodyPart::chest: return VRL_BODY_CHEST;
+		case BodyPart::left_elbow: return VRL_BODY_LEFT_ELBOW;
+		case BodyPart::right_elbow: return VRL_BODY_RIGHT_ELBOW;
+		case BodyPart::hips: return VRL_BODY_HIPS;
+		case BodyPart::left_knee: return VRL_BODY_LEFT_KNEE;
+		case BodyPart::right_knee: return VRL_BODY_RIGHT_KNEE;
+		case BodyPart::left_foot: return VRL_BODY_LEFT_FOOT;
+		case BodyPart::right_foot: return VRL_BODY_RIGHT_FOOT;
+		case BodyPart::count: break;
+	}
+	return VRL_BODY_PARTS;
+}
+
+void VrPipeline::send_body_locked()
+{
+	if (body.h.size)
+		server->send(&body, sizeof body);
+}
+
+void VrPipeline::on_body_tracking(std::span<const BodyTrackerPose> trackers)
+{
+	vrl_body b{};
+	b.h = {VRL_BODY, sizeof b};
+	for (const auto & t: trackers)
+	{
+		uint32_t part = vrl_part(t.part);
+		if (part >= VRL_BODY_PARTS or b.count >= VRL_BODY_PARTS)
+			continue;
+		auto & o = b.tracker[b.count++];
+		o.part = part;
+		if (t.orientation_valid and t.position_valid)
+			o.flags = VRL_POSE_VALID | VRL_POSE_TRACKED;
+		std::copy(t.pose.orientation.begin(), t.pose.orientation.end(), o.orientation);
+		std::copy(t.pose.position.begin(), t.pose.position.end(), o.position);
+		std::copy(t.linear_velocity.begin(), t.linear_velocity.end(), o.lin_vel);
+		std::copy(t.angular_velocity.begin(), t.angular_velocity.end(), o.ang_vel);
+		b.time = t.time;
+	}
+	std::lock_guard l(body_mutex);
+	bool was = body.count > 0;
+	body = b;
+	if (was != (b.count > 0))
+	{
+		printf("[vrhost] body tracking: %u tracker%s\n", b.count, b.count == 1 ? "" : "s");
+		fflush(stdout);
+	}
+	server->send(&b, sizeof b);
 }
 
 void VrPipeline::on_refresh_rate(float hz)
@@ -232,6 +343,10 @@ void VrPipeline::on_message(const void * msg, size_t n)
 	{
 		send_state(session.connected());
 		send_input();
+		std::lock_guard l(hand_mutex);
+		send_hands_locked();
+		std::lock_guard lb(body_mutex);
+		send_body_locked();
 		return;
 	}
 	if (h->type == VRL_HAPTICS and n == sizeof(vrl_haptics))

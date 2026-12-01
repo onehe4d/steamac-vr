@@ -360,6 +360,140 @@ static void test_skeleton() {
           near(l[i].position.v[2], r[i].position.v[2], 1e-5f));
 }
 
+static Quat bone_q(const vr::VRBoneTransform_t &b) { return Quat{b.orientation.x, b.orientation.y, b.orientation.z, b.orientation.w}; }
+static Quat conj(Quat q) { return Quat{-q.x, -q.y, -q.z, q.w}; }
+static float dot3(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+// the direction from bone a to bone b (model space), in bone `frame`'s axes
+static void dir_in(const vr::VRBoneTransform_t *m, int frame, int a, int b, float out[3]) {
+  float d[3] = {m[b].position.v[0] - m[a].position.v[0], m[b].position.v[1] - m[a].position.v[1],
+                m[b].position.v[2] - m[a].position.v[2]};
+  qrot(conj(bone_q(m[frame])), d, out);
+  float n = sqrtf(dot3(out, out));
+  for (int i = 0; i < 3; i++) out[i] /= n;
+}
+
+// A hand built from the XR_EXT_hand_tracking conventions alone (as a headset reports it): every joint's -Z along its
+// bone toward the tip, +Y out of the back of the hand, X = Y x Z (the thumb on +X for the left hand, on -X for the
+// right). Palm down, fingers forward along -Z; each knuckle bent toward the palm (-Y) by `bend` radians.
+static void xr_hand(int hand, float bend, svr_hand_joint j[SVR_HAND_JOINTS]) {
+  memset(j, 0, sizeof(svr_hand_joint) * SVR_HAND_JOINTS);
+  float side = hand ? -1.0f : 1.0f;
+  auto set = [&](int i, Quat q, const float p[3]) {
+    j[i].orientation[0] = q.x, j[i].orientation[1] = q.y, j[i].orientation[2] = q.z, j[i].orientation[3] = q.w;
+    memcpy(j[i].position, p, sizeof(float) * 3);
+  };
+  const float palm[3] = {0, 0, 0.02f}, wrist[3] = {0, 0, 0.06f};
+  set(0, Quat{}, palm);
+  set(1, Quat{}, wrist);
+  // digit d: base, yaw (toward its side), straight joints before the bending ones, lengths
+  const float base[5][3] = {{side * 0.02f, -0.01f, 0.05f}, {side * 0.022f, 0, 0.055f}, {side * 0.004f, 0, 0.055f},
+                            {side * -0.014f, 0, 0.055f}, {side * -0.03f, 0, 0.055f}};
+  const float len[5][4] = {{0.04f, 0.035f, 0.03f, 0}, {0.065f, 0.04f, 0.025f, 0.02f}, {0.065f, 0.045f, 0.028f, 0.022f},
+                           {0.062f, 0.042f, 0.026f, 0.02f}, {0.058f, 0.032f, 0.02f, 0.018f}};
+  for (int d = 0; d < 5; d++) {
+    int first = d ? 6 + (d - 1) * 5 : 2, n = d ? 5 : 4;
+    float yaw = d ? 0 : side * 0.6f, p[3] = {base[d][0], base[d][1], base[d][2]};
+    for (int k = 0; k < n; k++) {
+      float a = -bend * (float)(k > 0 ? k : 0);  // the metacarpal is straight, each knuckle after it bends
+      Quat q = qmul(Quat{0, sinf(yaw / 2), 0, cosf(yaw / 2)}, Quat{sinf(a / 2), 0, 0, cosf(a / 2)});
+      set(first + k, q, p);
+      const float along[3] = {0, 0, -len[d][k]};
+      float step[3];
+      qrot(q, along, step);
+      for (int i = 0; i < 3; i++) p[i] += step[i];
+    }
+  }
+}
+
+static void test_hand_joints() {
+  // 1. Joints made from hand_pose()'s skeleton (the inverse of the bone turns) give that skeleton back: bone i is
+  //    joint i, parent-space offsets and turns, the aux bones.
+  const float curls[3][5] = {{0, 0, 0, 0, 0}, {0.3f, 0.8f, 0.5f, 0.2f, 1}, {1, 1, 1, 1, 1}};
+  const float splay[5] = {0.5f, -0.5f, 0, 0.3f, 1}, splay0[5] = {};
+  for (int hand = 0; hand < 2; hand++)
+    for (int c = 0; c < 3; c++) {
+      vr::VRBoneTransform_t sim[kHandBoneCount], model[kHandBoneCount], out[kHandBoneCount];
+      hand_pose(hand, curls[c], c == 1 ? splay : splay0, sim);
+      hand_to_model_space(sim, model);
+      // a bone's frame is its joint's turned by the bone turn: undo it with the turns' inverses
+      const float h = 0.70710678f;
+      Quat finger = hand ? Quat{0, -h, 0, h} : Quat{h, 0, -h, 0}, wrist = hand ? Quat{h, -h, 0, 0} : Quat{h, h, 0, 0};
+      svr_hand_joint j[SVR_HAND_JOINTS] = {};
+      for (int b = kBoneWrist; b <= kBonePinky4; b++) {
+        Quat q = qnorm(qmul(bone_q(model[b]), conj(b == kBoneWrist ? wrist : finger)));
+        j[b].orientation[0] = q.x, j[b].orientation[1] = q.y, j[b].orientation[2] = q.z, j[b].orientation[3] = q.w;
+        memcpy(j[b].position, model[b].position.v, sizeof(float) * 3);
+      }
+      j[0] = j[1];
+      hand_pose_from_joints(hand, j, out);
+      for (int b = 0; b < kHandBoneCount; b++) {
+        Quat a = bone_q(out[b]), e = bone_q(sim[b]);
+        float qd = fabsf(a.x * e.x + a.y * e.y + a.z * e.z + a.w * e.w);
+        CHECK(near(qd, 1, 1e-4f) && near(dist(out[b], sim[b]), 0, 1e-5f));
+        CHECK(near(out[b].position.v[3], 1));
+      }
+      // the summary reads hand_pose()'s curls back
+      float sc[5], ss[4];
+      hand_summary_from_joints(j, sc, ss);
+      for (int d = 0; d < 5; d++) CHECK(near(sc[d], curls[c][d], 0.06f));
+      for (int s = 0; s < 4; s++) CHECK(ss[s] >= 0 && ss[s] <= 1);
+    }
+
+  // 2. A hand as a headset reports it lands in hand_pose()'s axes: seen from the wrist bone, the fingers point the
+  //    same way, the index knuckle is on the same side of the pinky's, and the fingers curl toward the same palm.
+  for (int hand = 0; hand < 2; hand++) {
+    svr_hand_joint flat[SVR_HAND_JOINTS], bent[SVR_HAND_JOINTS];
+    xr_hand(hand, 0, flat);
+    xr_hand(hand, 80 * 3.14159265f / 180, bent);
+    vr::VRBoneTransform_t xo[kHandBoneCount], xf[kHandBoneCount], ro[kHandBoneCount], rf[kHandBoneCount];
+    hand_pose_from_joints(hand, flat, xo);
+    hand_pose_from_joints(hand, bent, xf);
+    const float zero[5] = {}, one[5] = {1, 1, 1, 1, 1};
+    hand_pose(hand, zero, zero, ro);
+    hand_pose(hand, one, zero, rf);
+    // positions are the joints' as given (model space = the base pose's)
+    vr::VRBoneTransform_t xom[kHandBoneCount], xfm[kHandBoneCount], rom[kHandBoneCount], rfm[kHandBoneCount];
+    hand_to_model_space(xo, xom);
+    hand_to_model_space(xf, xfm);
+    hand_to_model_space(ro, rom);
+    hand_to_model_space(rf, rfm);
+    for (int b = 1; b < SVR_HAND_JOINTS; b++)
+      CHECK(near(xfm[b].position.v[0], bent[b].position[0], 1e-5f) && near(xfm[b].position.v[1], bent[b].position[1], 1e-5f) &&
+            near(xfm[b].position.v[2], bent[b].position[2], 1e-5f));
+    float a[3], e[3];
+    dir_in(xom, kBoneWrist, kBoneWrist, kBoneMiddle4, a);
+    dir_in(rom, kBoneWrist, kBoneWrist, kBoneMiddle4, e);
+    CHECK(dot3(a, e) > 0.9f);  // the fingers
+    dir_in(xom, kBoneWrist, kBonePinky1, kBoneIndex1, a);
+    dir_in(rom, kBoneWrist, kBonePinky1, kBoneIndex1, e);
+    CHECK(dot3(a, e) > 0.9f);  // across the knuckles, pinky to index
+    // the way the index tip moves when the hand closes: toward the palm
+    float xa[3], xb[3], ra[3], rb[3];
+    dir_in(xom, kBoneWrist, kBoneWrist, kBoneIndex4, xa);
+    dir_in(xfm, kBoneWrist, kBoneWrist, kBoneIndex4, xb);
+    dir_in(rom, kBoneWrist, kBoneWrist, kBoneIndex4, ra);
+    dir_in(rfm, kBoneWrist, kBoneWrist, kBoneIndex4, rb);
+    float xm[3] = {xb[0] - xa[0], xb[1] - xa[1], xb[2] - xa[2]}, rm[3] = {rb[0] - ra[0], rb[1] - ra[1], rb[2] - ra[2]};
+    CHECK(dot3(xm, rm) / sqrtf(dot3(xm, xm) * dot3(rm, rm)) > 0.7f);
+    // every finger bone lies along its parent's x axis, +x for the left hand and -x for the right (as bone())
+    for (int b = kBoneIndex1; b <= kBonePinky4; b++) {
+      if ((b - kBoneIndex0) % 5 == 0) continue;
+      float l = sqrtf(dot3(xf[b].position.v, xf[b].position.v));
+      CHECK(near(xf[b].position.v[0], hand ? -l : l, 1e-4f));
+    }
+    // a knuckle closing the hand turns about +z, as hand_pose() curls
+    for (int f = 0; f < 4; f++) {
+      Quat q = bone_q(xf[kBoneIndex2 + f * 5]);
+      CHECK((q.w < 0 ? -q.z : q.z) > 0.5f && near(q.x, 0, 1e-3f) && near(q.y, 0, 1e-3f));
+    }
+    float sc[5], ss[4];
+    hand_summary_from_joints(flat, sc, ss);
+    for (int d = 0; d < 5; d++) CHECK(sc[d] < 0.02f);
+    hand_summary_from_joints(bent, sc, ss);
+    for (int d = 1; d < 5; d++) CHECK(sc[d] > 0.85f);
+  }
+}
+
 static void test_overlay() {
   vr::IVROverlay *ov = (vr::IVROverlay *)overlay_iface();
   vr::VROverlayHandle_t h = 0, h2 = 0, thumb = 0, found = 0;
@@ -472,6 +606,7 @@ static void test_overlay() {
 int main(int argc, char **argv) {
   test_title_bindings(argc > 1 ? argv[1] : "tests/data/vrchat");
   test_skeleton();
+  test_hand_joints();
   test_overlay();
   test_json();
   test_bindings();

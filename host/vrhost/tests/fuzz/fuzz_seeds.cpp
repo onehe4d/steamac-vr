@@ -47,14 +47,14 @@ int main(int argc, char ** argv)
 	info.settings.preferred_refresh_rate = 72;
 	info.speaker = fh::headset_info_packet::audio_description{2, 48000};
 	info.microphone = fh::headset_info_packet::audio_description{1, 48000};
-	info.supported_codecs = {wivrn::h265, wivrn::h264};
+	info.supported_codecs = {{wivrn::h265, false}, {wivrn::h264, false}};
 	info.system_name = "seed";
-	for (auto & f: info.fov)
-		f = {-0.8f, 0.8f, 0.8f, -0.8f};
 	fh::tracking tr{};
 	tr.device_poses.push_back({});
 	tr.device_poses.back().device = wivrn::device_id::HEAD;
 	tr.device_poses.back().flags = fh::orientation_valid | fh::position_valid;
+	for (auto & v: tr.views)
+		v.fov = {-0.8f, 0.8f, 0.8f, -0.8f};
 	fh::inputs in{};
 	in.values.push_back({.id = wivrn::device_id::LEFT_TRIGGER_VALUE, .value = 0.5f});
 	fh::feedback fb{};
@@ -74,7 +74,7 @@ int main(int argc, char ** argv)
 	        fh::settings_changed{.bitrate_bps = 1000000},
 	        fh::refresh_rate_changed{.from = 72, .to = 90},
 	        ad,
-	        fh::battery{.charge = 0.5f, .present = true},
+	        fh::battery{.device = wivrn::device_id::HEAD, .charge = 0.5f},
 	        fh::get_application_list{.language = "en"},
 	        fh::start_app{.app_id = "steam"},
 	};

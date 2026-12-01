@@ -79,6 +79,8 @@ public:
 	void on_connected(const HeadsetInfo &) override;
 	void on_disconnected() override;
 	void on_input(std::span<const InputValue>) override;
+	void on_hand_tracking(const HandTracking &) override;
+	void on_body_tracking(std::span<const BodyTrackerPose>) override;
 	void on_refresh_rate(float hz) override;
 
 	uint64_t timings_sent() const { return timings; }
@@ -97,6 +99,8 @@ private:
 	static vrl_state default_view(); // the view a game gets before any headset connected
 	vrl_state last_view{};           // the last connected headset's view (send_state)
 	void send_input();
+	void send_hands_locked();
+	void send_body_locked();
 	void frame_clock();
 	VrSession & session;
 	std::mutex m;
@@ -113,6 +117,16 @@ private:
 	std::mutex input_mutex;
 	float input[2][21] = {}; // VRL_INPUT_COUNT
 	int64_t input_time = 0;
+	// Hand tracking: the newest VRL_HAND per hand and whether the hand (not a controller) is that hand's input. A hand
+	// becomes the input when the headset tracks it without a controller profile, and stays it while it is out of view,
+	// until the headset reports a controller for it again.
+	std::mutex hand_mutex;
+	vrl_hand hands[2] = {};
+	bool hand_active[2] = {};
+	bool hand_no_grip_logged[2] = {};
+	// Body tracking as trackers: the newest VRL_BODY (empty: no body tracking)
+	std::mutex body_mutex;
+	vrl_body body{};
 	std::atomic<bool> quit{false};
 	std::atomic<uint64_t> timings{0}, haptics{0};
 	std::atomic<float> refresh{0};

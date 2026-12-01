@@ -43,6 +43,24 @@ struct FakeHeadsetOptions
 	float refresh_hz = 72;
 	float yaw_amplitude = 0.3f, pitch_amplitude = 0, motion_hz = 0.159f;
 	bool controllers = false;
+	// Optical hand tracking (headset_info hand_tracking): once the server asks for the hands (tracking_control), the
+	// left hand is tracked without a controller (interaction profile ext/hand_interaction_ext, a grip pose, joint i at
+	// fake_hand_joint(i) relative to that grip) and the right one holds a controller (its skeleton estimated from the
+	// controller, hand_tracking id right_controller, as WiVRn v26.11 sends it).
+	bool hands = false;
+	// Body tracking: once the server asks for it (tracking_control), a body packet per tracking tick, in the format of
+	// the headset's body source: meta and fb are meta_body packets (84-joint XR_META_body_tracking_full_body, or the
+	// 70-joint XR_FB_body_tracking set without knees and feet), bd is a bd_body packet (Pico's 24-joint
+	// XR_BD_body_tracking). The body parts sit at fake_body_joint(part) (metres from the root at (0, 1, 0), identity
+	// orientation); every other joint is at the root. body_parts: the user's choice (enabled_body_parts).
+	enum class Body
+	{
+		none,
+		meta,
+		fb,
+		bd,
+	} body = Body::none;
+	uint32_t body_parts = ~0u;
 	struct View
 	{
 		std::array<std::array<float, 4>, 2> orientation; // x, y, z, w per eye (view_info pose: the render pose)
@@ -111,6 +129,33 @@ struct FakeHeadsetResult
 	std::vector<std::string> app_ids;      // last application_list received
 	std::vector<float> refresh_changes;    // refresh_rate_change requests received (answered with refresh_rate_changed)
 	int net_dropped = 0;                   // shards the network shaping dropped
+	bool hands_requested = false;          // a tracking_control asked for both hands
+	int hand_packets = 0;                  // hand_tracking packets sent
+	bool body_requested = false;           // a tracking_control asked for the body
+	int body_packets = 0;                  // body packets sent (meta_body or bd_body)
 };
 
+// FakeHeadsetOptions::body: a body part's position (the joint's position relative to the root at (0, 1, 0)).
+inline std::array<float, 3> fake_body_joint(int part)
+{
+	static const std::array<std::array<float, 3>, 8> spots{{
+	        {0, 0.30f, -0.20f},   // chest
+	        {0.30f, 0.25f, -0.20f},  // left elbow
+	        {-0.30f, 0.25f, -0.20f}, // right elbow
+	        {0, -0.05f, -0.20f},  // hips
+	        {0.10f, -0.50f, -0.20f}, // left knee
+	        {-0.10f, -0.50f, -0.20f}, // right knee
+	        {0.10f, -0.90f, -0.25f}, // left foot
+	        {-0.10f, -0.90f, -0.25f}, // right foot
+	}};
+	return part >= 0 and part < 8 ? spots[part] : std::array<float, 3>{};
+}
+
 FakeHeadsetResult run_fake_headset(const FakeHeadsetOptions &);
+
+// FakeHeadsetOptions::hands: joint i of the left hand relative to its grip pose (position x, y, z; radius 5 mm),
+// identity orientation but for joint 3, turned 90 degrees about +x
+inline std::array<float, 3> fake_hand_joint(int i)
+{
+	return {0.01f * float(i % 5), -0.002f * float(i), -0.006f * float(i)};
+}

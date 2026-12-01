@@ -25,6 +25,14 @@ int64_t now_ns() {
 static constexpr int64_t kPacerPollNs = 250000;
 // the longest wait_frame waits for one pacer frame (a backstop: the exporter stops flagging PACER_LIVE first)
 static constexpr int64_t kPacerWaitMaxNs = 200000000;
+// hand tracking: polled at most this often (the headset sends a sample per display frame); a hand whose newest
+// sample is older than kHandStaleNs is not seen, and one with no sample for kHandGoneNs is not the input any more
+static constexpr int64_t kHandsPollNs = 4000000;
+static constexpr int64_t kHandStaleNs = 250000000;
+static constexpr int64_t kHandGoneNs = 2000000000;
+// body tracking, polled the same way; a tracker whose sample is older than kBodyStaleNs has no pose
+static constexpr int64_t kBodyPollNs = 4000000;
+static constexpr int64_t kBodyStaleNs = 250000000;
 
 static void sleep_until(int64_t t) {
   timespec ts{(time_t)(t / 1000000000), (long)(t % 1000000000)};
@@ -78,6 +86,13 @@ void Runtime::shutdown() {
   transport_.reset();
   events_.clear();
   memset(connected_, 0, sizeof(connected_));
+  memset(&hands_, 0, sizeof(hands_));
+  hands_fetched_ = 0;
+  hands_unsupported_ = false;
+  hand_logged_[0] = hand_logged_[1] = false;
+  memset(&body_, 0, sizeof(body_));
+  body_fetched_ = 0;
+  body_unsupported_ = false;
 }
 
 svr_hello_rep Runtime::hello() const {
@@ -91,7 +106,118 @@ float Runtime::refresh_hz() const {
 }
 
 // caller holds no lock
+void Runtime::fetch_hands() {
+  {
+    std::lock_guard<std::mutex> g(m_);
+    if (!transport_ || hands_unsupported_) return;
+    int64_t now = now_ns();
+    if (hands_fetched_ && now - hands_fetched_ < kHandsPollNs) return;
+    hands_fetched_ = now;
+  }
+  svr_hands_req req{};
+  req.h = {SVR_HANDS, sizeof(req)};
+  svr_hands_rep rep{};
+  int r = transport_->call(&req.h, &rep.h, sizeof(rep));
+  std::lock_guard<std::mutex> g(m_);
+  if (r || rep.h.op != SVR_HANDS || rep.h.size != sizeof(rep)) {
+    // a host from before hand tracking: hands stay on their controllers
+    hands_unsupported_ = true;
+    memset(&hands_, 0, sizeof(hands_));
+    SVR_INFO("host has no hand tracking (%d): hands are controllers only", r);
+    return;
+  }
+  hands_ = rep;
+  for (int h = 0; h < 2; h++) {
+    bool a = hand_active_locked(h);
+    if (a == hand_logged_[h]) continue;
+    hand_logged_[h] = a;
+    SVR_INFO("%s hand: %s", h ? "right" : "left", a ? "tracked hand (skeletal tracking full)" : "controller");
+  }
+}
+
+bool Runtime::hand_active_locked(int hand) const {
+  const svr_hand &h = hands_.hand[hand ? 1 : 0];
+  return (h.flags & SVR_HAND_ACTIVE) && hands_.host_now - h.time < kHandGoneNs;
+}
+
+bool Runtime::hand_valid_locked(int hand) const {
+  const svr_hand &h = hands_.hand[hand ? 1 : 0];
+  return hand_active_locked(hand) && (h.flags & SVR_HAND_VALID) && hands_.host_now - h.time < kHandStaleNs;
+}
+
+const char *body_part_vive_role(int part) {
+  static const char *const roles[SVR_BODY_PARTS] = {"chest",     "left_elbow", "right_elbow", "waist",
+                                                    "left_knee", "right_knee", "left_foot",   "right_foot"};
+  return part >= 0 && part < SVR_BODY_PARTS ? roles[part] : "";
+}
+
+const char *body_part_role_hint(int part) {
+  static const char *const hints[SVR_BODY_PARTS] = {"TrackerRole_Chest",     "TrackerRole_LeftElbow", "TrackerRole_RightElbow",
+                                                    "TrackerRole_Waist",     "TrackerRole_LeftKnee",  "TrackerRole_RightKnee",
+                                                    "TrackerRole_LeftFoot",  "TrackerRole_RightFoot"};
+  return part >= 0 && part < SVR_BODY_PARTS ? hints[part] : "";
+}
+
+const char *body_part_name(int part) {
+  static const char *const names[SVR_BODY_PARTS] = {"Chest", "Left Elbow", "Right Elbow", "Waist",
+                                                    "Left Knee", "Right Knee", "Left Foot", "Right Foot"};
+  return part >= 0 && part < SVR_BODY_PARTS ? names[part] : "";
+}
+
+// caller holds no lock
+void Runtime::fetch_body() {
+  {
+    std::lock_guard<std::mutex> g(m_);
+    if (!transport_ || body_unsupported_) return;
+    int64_t now = now_ns();
+    if (body_fetched_ && now - body_fetched_ < kBodyPollNs) return;
+    body_fetched_ = now;
+  }
+  svr_body_req req{};
+  req.h = {SVR_BODY, sizeof(req)};
+  svr_body_rep rep{};
+  int r = transport_->call(&req.h, &rep.h, sizeof(rep));
+  std::lock_guard<std::mutex> g(m_);
+  if (r || rep.h.op != SVR_BODY || rep.h.size != sizeof(rep)) {
+    // a host from before body tracking: no trackers
+    body_unsupported_ = true;
+    memset(&body_, 0, sizeof(body_));
+    SVR_INFO("host has no body tracking (%d): no body trackers", r);
+    return;
+  }
+  body_ = rep;
+}
+
+int Runtime::tracker_part(vr::TrackedDeviceIndex_t i) {
+  return i >= kFirstTracker && i < kDeviceCount ? int(i - kFirstTracker) : -1;
+}
+
+bool Runtime::body_valid_locked(int part) const {
+  if (body_.host_now - body_.time >= kBodyStaleNs) return false;
+  for (uint32_t j = 0; j < body_.count && j < SVR_BODY_PARTS; j++)
+    if ((int)body_.tracker[j].part == part) return (body_.tracker[j].flags & SVR_POSE_VALID) != 0;
+  return false;
+}
+
+// caller holds the lock; the device's connectivity is in connected_ (the body lists the part)
+vr::TrackedDevicePose_t Runtime::tracker_pose_locked(int part) const {
+  for (uint32_t j = 0; j < body_.count && j < SVR_BODY_PARTS; j++) {
+    const svr_body_tracker &t = body_.tracker[j];
+    if ((int)t.part != part) continue;
+    svr_pose p{};
+    for (int k = 0; k < 4; k++) p.orientation[k] = t.orientation[k];
+    for (int k = 0; k < 3; k++) p.position[k] = t.position[k], p.lin_vel[k] = t.lin_vel[k], p.ang_vel[k] = t.ang_vel[k];
+    // a tracker has no velocity to extrapolate with: its pose is the sample's, valid while the sample is fresh
+    if (body_valid_locked(part)) p.flags = (t.flags & SVR_POSE_VALID) | SVR_POSE_TRACKED;
+    return to_openvr(p, connected_[kFirstTracker + part]); // the caller holds the lock
+  }
+  return to_openvr(svr_pose{}, false);
+}
+
+// caller holds no lock
 bool Runtime::fetch(svr_frame_rep *out) {
+  fetch_hands();
+  fetch_body();
   svr_frame_req req{};
   req.h = {SVR_FRAME, sizeof(req)};
   bool need_view;
@@ -130,9 +256,23 @@ bool Runtime::fetch(svr_frame_rep *out) {
   hello_.connected = rep.connected;
   // device connection changes become OpenVR events. The HMD stays connected while the runtime is up, as SteamVR
   // keeps it in standby when the headset leaves: its pose turns invalid, the game keeps running and rendering.
+  // A hand's controller and tracked-hand devices take turns: the tracked hand stays connected (pose invalid) while
+  // the headset does not see it, until a controller is the hand's input again.
+  bool active[2] = {hand_active_locked(0), hand_active_locked(1)};
   bool conn[kDeviceCount] = {true,
-                             rep.connected && (rep.pose[SVR_DEV_LEFT_GRIP].flags & SVR_POSE_VALID),
-                             rep.connected && (rep.pose[SVR_DEV_RIGHT_GRIP].flags & SVR_POSE_VALID)};
+                             rep.connected && !active[0] && (rep.pose[SVR_DEV_LEFT_GRIP].flags & SVR_POSE_VALID),
+                             rep.connected && !active[1] && (rep.pose[SVR_DEV_RIGHT_GRIP].flags & SVR_POSE_VALID),
+                             rep.connected && active[0], rep.connected && active[1]};
+  // body trackers: connected while the body tracking lists the part (what VRChat counts as a full-body tracker)
+  for (int part = 0; part < SVR_BODY_PARTS; part++) {
+    bool listed = false;
+    if (rep.connected)
+      for (uint32_t j = 0; j < body_.count && j < SVR_BODY_PARTS; j++)
+        listed |= (int)body_.tracker[j].part == part;
+    conn[kFirstTracker + part] = listed;
+  }
+  bool before[kDeviceCount];
+  memcpy(before, connected_, sizeof(before));
   for (uint32_t i = 0; i < kDeviceCount; i++) {
     if (conn[i] != connected_[i]) {
       connected_[i] = conn[i];
@@ -140,6 +280,11 @@ bool Runtime::fetch(svr_frame_rep *out) {
       ev.eventType = conn[i] ? vr::VREvent_TrackedDeviceActivated : vr::VREvent_TrackedDeviceDeactivated;
       ev.trackedDeviceIndex = i;
       events_.push_back(ev);
+      // controller -> tracked hand or back: the role's device (GetTrackedDeviceIndexForControllerRole) changed
+      if (conn[i] && i != kHmd && i < kFirstTracker && before[i >= kLeftHand ? i - 2 : i + 2]) {
+        ev.eventType = vr::VREvent_TrackedDeviceRoleChanged;
+        events_.push_back(ev);
+      }
     }
   }
   if (out) *out = rep;
@@ -238,8 +383,12 @@ svr_pose Runtime::pose_at(int dev, int64_t guest_t) const {
   return extrapolate(latest_.pose[dev], dt);
 }
 
+// a tracked hand's base pose (the root of its skeleton) is its grip pose
 static int device_to_svr(vr::TrackedDeviceIndex_t i) {
-  return i == kHmd ? SVR_DEV_HEAD : i == kLeft ? SVR_DEV_LEFT_GRIP : i == kRight ? SVR_DEV_RIGHT_GRIP : -1;
+  return i == kHmd                          ? SVR_DEV_HEAD
+         : i == kLeft || i == kLeftHand   ? SVR_DEV_LEFT_GRIP
+         : i == kRight || i == kRightHand ? SVR_DEV_RIGHT_GRIP
+                                            : -1;
 }
 
 bool Runtime::device_connected(vr::TrackedDeviceIndex_t i) const {
@@ -247,16 +396,68 @@ bool Runtime::device_connected(vr::TrackedDeviceIndex_t i) const {
   return i < kDeviceCount && connected_[i];
 }
 
-vr::TrackedDevicePose_t Runtime::device_pose(vr::TrackedDeviceIndex_t i, float seconds_from_now) const {
+// a tracked hand's pose is valid only while the headset sees the hand
+vr::TrackedDevicePose_t Runtime::hand_pose_validity(vr::TrackedDeviceIndex_t i, vr::TrackedDevicePose_t t) const {
+  if ((i != kLeftHand && i != kRightHand) || !t.bPoseIsValid) return t;
+  std::lock_guard<std::mutex> g(m_);
+  if (hand_valid_locked(i - kLeftHand)) return t;
+  t.bPoseIsValid = false;
+  t.eTrackingResult = vr::TrackingResult_Running_OutOfRange;
+  t.mDeviceToAbsoluteTracking = identity34();
+  return t;
+}
+
+vr::TrackedDevicePose_t Runtime::device_pose_at(vr::TrackedDeviceIndex_t i, int64_t guest_t) const {
+  if (int part = tracker_part(i); part >= 0) {
+    std::lock_guard<std::mutex> g(m_);
+    return tracker_pose_locked(part);
+  }
   int d = device_to_svr(i);
   if (d < 0) return to_openvr(svr_pose{}, false);
-  return to_openvr(pose_at(d, now_ns() + (int64_t)(seconds_from_now * 1e9f)), device_connected(i));
+  return hand_pose_validity(i, to_openvr(pose_at(d, guest_t), device_connected(i)));
+}
+
+vr::TrackedDevicePose_t Runtime::device_pose(vr::TrackedDeviceIndex_t i, float seconds_from_now) const {
+  return device_pose_at(i, now_ns() + (int64_t)(seconds_from_now * 1e9f));
 }
 
 vr::TrackedDevicePose_t Runtime::device_frame_pose(vr::TrackedDeviceIndex_t i) const {
+  if (int part = tracker_part(i); part >= 0) {
+    std::lock_guard<std::mutex> g(m_);
+    return tracker_pose_locked(part);
+  }
   int d = device_to_svr(i);
   if (d < 0) return to_openvr(svr_pose{}, false);
-  return to_openvr(frame_pose(d), device_connected(i));
+  return hand_pose_validity(i, to_openvr(frame_pose(d), device_connected(i)));
+}
+
+bool Runtime::body_tracker(int part, svr_body_tracker *out) const {
+  if (!out) return false;
+  std::lock_guard<std::mutex> g(m_);
+  if (part < 0 || part >= SVR_BODY_PARTS || body_.host_now - body_.time >= kBodyStaleNs) return false;
+  for (uint32_t j = 0; j < body_.count && j < SVR_BODY_PARTS; j++) {
+    if ((int)body_.tracker[j].part != part) continue;
+    *out = body_.tracker[j];
+    return true;
+  }
+  return false;
+}
+
+bool Runtime::hand_active(int hand) const {
+  std::lock_guard<std::mutex> g(m_);
+  return hand_active_locked(hand);
+}
+
+vr::TrackedDeviceIndex_t Runtime::hand_device(int hand) const {
+  std::lock_guard<std::mutex> g(m_);
+  return (hand_active_locked(hand) ? kLeftHand : kLeft) + (hand ? 1 : 0);
+}
+
+bool Runtime::hand_joints(int hand, svr_hand *out) const {
+  std::lock_guard<std::mutex> g(m_);
+  if (!hand_valid_locked(hand)) return false;
+  *out = hands_.hand[hand ? 1 : 0];
+  return true;
 }
 
 int64_t Runtime::last_vsync_guest() const {
@@ -266,6 +467,9 @@ int64_t Runtime::last_vsync_guest() const {
 
 float Runtime::input(int hand, int id) const {
   std::lock_guard<std::mutex> g(m_);
+  // a put-down controller sends nothing: VRChat reads a tracked hand's gestures from its skeleton, and a stale or
+  // emulated button would click twice (creators.vrchat.com/platforms/pc/steamvr-drivers, "Controller Emulation")
+  if (hand_active_locked(hand)) return 0;
   return latest_.input[hand][id];
 }
 

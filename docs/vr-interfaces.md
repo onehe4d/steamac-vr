@@ -43,7 +43,19 @@ protocol is an adapter behind it (`WivrnSession` in `src/wivrn/`, an `AlvrSessio
 | `submit(Frame)` | `frame_id`, `display_time`, `pose[2]`, `fov[2]`, `eye[2].surface`, `foveation[2]` (WiVRn `foveation_parameter` x/y the compositor applied; empty = identity; sent in `view_info`, vr-int); encodes both eyes and sends; the surfaces may be reused when it returns |
 | `haptics(Device, duration, frequency, amplitude)` | to the headset |
 | `request_idr()` | force an IDR on both streams |
-| `SessionListener` | `on_connected`, `on_disconnected`, `on_tracking(TrackedPose[])`, `on_input(InputValue[])`, `on_refresh_rate` |
+| `SessionListener` | `on_connected`, `on_disconnected`, `on_tracking(TrackedPose[])`, `on_input(InputValue[])`, `on_hand_tracking(HandTracking)`, `on_body_tracking(BodyTrackerPose[])`, `on_refresh_rate` |
+
+**Body tracking.** `BodyTrackerPose` is one body part as a tracker (`BodyPart`: chest, left/right elbow, hips,
+left/right knee, left/right foot — VRChat's full-body points) with its pose in stage space; the adapter lists the parts
+the user enabled, `valid`/not from the headset's joint flags. The WiVRn adapter asks for it (`device_id::BODY` in
+`tracking_control`) when the headset announces body tracking, and reads Meta full body (84 joints), Meta/FB body
+(70) and BD body (24).
+
+**Hand tracking.** `HandTracking` is one hand's sample: the 26 XR_EXT_hand_tracking joints (`XrHandJointEXT` order,
+OpenXR joint axes, stage space, radius in metres), whether they are tracked (`valid`), and whether the headset's
+current input for that hand is a controller (`controller`, the WiVRn adapter: the hand's interaction profile is
+neither none, `khr/simple_controller` nor `ext/hand_interaction_ext`). Only headsets with `HeadsetInfo::hand_tracking`
+send them; the WiVRn adapter asks for `LEFT_HAND`/`RIGHT_HAND` in `tracking_control` (once per frame, prediction 0).
 
 **Encoder input format [decided].** `EyeImage.surface` is an IOSurface in `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`
 (`'420f'`, NV12, BT.709 **full range**: what WiVRn's server writes in `foveation.comp` and what its clients' samplers
@@ -90,6 +102,8 @@ M0/M2/M3 add their message structs there). Two channels, both set up when `steam
 | host→vm | `VRL_INPUT` `vrl_input` | on change: the whole `value[2][21]` table |
 | vm→host | `VRL_HAPTICS` `vrl_haptics` | hand, duration_s, frequency, amplitude → `VrSession::haptics` |
 | host→vm | `VRL_STATE` `vrl_state` | on headset connect / disconnect / refresh-rate change |
+| host→vm | `VRL_BODY` `vrl_body` | once per body sample (and empty on disconnect / `VRL_HELLO`): time, count, `tracker[]` {part (`VRL_BODY_*`), flags `VRL_POSE_*`, orientation, position, velocities} — the body parts the user enabled as SteamVR trackers |
+| host→vm | `VRL_HAND` `vrl_hand` | per hand on each hand-tracking sample, on disconnect (cleared) and on `VRL_HELLO`: time, hand, flags `VRL_HAND_ACTIVE` (the hand, not a controller, is its input) / `VRL_HAND_VALID` (joints tracked), 26 joints {orientation, position, radius} relative to the hand's grip pose at `time` (`session/hand_link.h`) |
 
 Both ends set `SO_RCVBUF` to `VRL_SOCKET_BUFFER` (256 KiB; the macOS default for AF_UNIX datagrams is 4 KiB and fills
 in a few frames). Host sends are non-blocking, so a stalled vm side loses timing packets instead of stalling the frame
@@ -183,6 +197,25 @@ Guest pieces: Proton `vrclient_x64` patch (`guest/proton-vrclient/patches`, LGPL
     already has that frame (or no timing arrived), the cadence continues locally at the refresh rate. Plus
     `vrl_poses` (with the time they are for) and `vrl_input`. The guest sleeps until wake_up itself.
   * `SVR_HAPTIC` → `vrl_haptics` to the host.
+  * `SVR_BODY` → the newest `vrl_body` as `svr_body_rep` (count 0 without a headset or before any `VRL_BODY`).
+  * `SVR_HANDS` → the newest `vrl_hand` of each hand as `svr_hands_rep {host_now, hand[2] {time, flags, joint[26]}}`
+    (flags 0 without a headset or before any `VRL_HAND`). An exporter from before hand tracking answers it with an
+    error; the runtime then never asks again and keeps the hands on their controllers.
+* **Body tracking in the runtime [implemented].** Eight more devices (5..12, `kFirstTracker + BodyPart`) of class
+  `TrackedDeviceClass_GenericTracker`, one per body part, connected while the body lists the part. Each presents as
+  SteamVR presents a Vive tracker with a role: `Prop_ControllerType_String` `vive_tracker_chest` / `_left_elbow` /
+  `_right_elbow` / `_waist` / `_left_knee` / `_right_knee` / `_left_foot` / `_right_foot`, tracking system
+  `lighthouse`, serial `steamac-body-<role>`; `IVRSettings` serves the same roles in SteamVR's `trackers` section
+  (`/devices/lighthouse/steamac-body-<role>` → `TrackerRole_Waist`, ...). No controller role (OptOut), no buttons, no
+  controller state.
+* **Hand tracking in the runtime [implemented].** A hand has two OpenVR devices: its controller (1 left, 2 right) and
+  the tracked hand (3 left, 4 right, `Prop_ControllerType_String` `steamac_hand`), as VRChat asks of streaming drivers
+  (creators.vrchat.com/platforms/pc/steamvr-drivers): exactly one is connected while a headset is, the tracked hand
+  while `SVR_HAND_ACTIVE` (it stays connected with an invalid pose while the hand is out of view). For it,
+  `GetSkeletalTrackingLevel` is `VRSkeletalTracking_Full`, the skeleton's bones come from the joints (bone i = joint i
+  from the wrist on, the root on the grip pose, aux bones as copies of the last knuckles, `hand_pose_from_joints`), the
+  summary from the joints' bends, the controller's buttons read as 0, and the hand's role, origin device and
+  `VREvent_TrackedDeviceRoleChanged` follow the switch.
 * **vrlink.h additions (host → vm unless noted), for M0 to send:** `VRL_STATE` `vrl_state` on connect/disconnect/
   refresh change; `VRL_TIMING` `vrl_timing` once per frame (the pacer's next frame); `VRL_POSES` `vrl_poses`
   {time, pose[VRL_DEV_COUNT] (orientation, position, lin_vel, ang_vel, flags VALID/TRACKED/VEL), stage space} once per
@@ -317,3 +350,7 @@ Game audio goes to the headset and the headset microphone comes back through one
 * 2026-10-11 integration agent (vr-int): host emits `VRL_STATE/TIMING/POSES/INPUT` and routes `VRL_HAPTICS` (section 3
   table, section 4); `VRL_SOCKET_BUFFER`; link reader thread in the wmtr exporter.
 * 2026-10-12 M5: section 6 (VR audio region).
+* 2026-11-29 hand tracking: `SessionListener::on_hand_tracking` / `HandTracking` (section 2), `VRL_HAND` (section 3),
+  `SVR_HANDS` and the runtime's tracked-hand devices (section 4).
+* 2026-12-01 body tracking: `SessionListener::on_body_tracking` / `BodyTrackerPose` (section 2), `VRL_BODY` (section 3),
+  `SVR_BODY` and the runtime's generic tracker devices with Vive tracker roles (section 4).

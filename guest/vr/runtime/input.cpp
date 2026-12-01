@@ -212,7 +212,8 @@ class Input : public StubIVRInput {
     int hand = skeleton_hand(a);
     if (hand < -1) return VRInputError_InvalidHandle;
     memset(d, 0, sizeof(*d));
-    d->bActive = hand >= 0 && Runtime::get().device_connected(hand ? kRight : kLeft);
+    Runtime &rt = Runtime::get();
+    d->bActive = hand >= 0 && rt.device_connected(rt.hand_device(hand));
     d->activeOrigin = hand >= 0 ? hand_handle_[hand] : 0;
     return VRInputError_None;
   }
@@ -255,8 +256,11 @@ class Input : public StubIVRInput {
   EVRInputError GetSkeletalTrackingLevel(VRActionHandle_t a, EVRSkeletalTrackingLevel *level) override {
     if (!level) return VRInputError_InvalidParam;
     std::lock_guard<std::mutex> g(m_);
-    if (skeleton_hand(a) < -1) return VRInputError_InvalidHandle;
-    *level = VRSkeletalTracking_Estimated;  // fingers follow buttons, triggers and touch sensors
+    int hand = skeleton_hand(a);
+    if (hand < -1) return VRInputError_InvalidHandle;
+    // a tracked hand: every joint measured (VRChat then reads gestures, pinches and menus from the skeleton);
+    // a controller: fingers follow its buttons, triggers and touch sensors
+    *level = hand >= 0 && Runtime::get().hand_active(hand) ? VRSkeletalTracking_Full : VRSkeletalTracking_Estimated;
     return VRInputError_None;
   }
   EVRInputError GetSkeletalBoneData(VRActionHandle_t a, EVRSkeletalTransformSpace space, EVRSkeletalMotionRange range,
@@ -277,6 +281,11 @@ class Input : public StubIVRInput {
     if (hand < -1) return VRInputError_InvalidHandle;
     if (hand < 0) return VRInputError_NoData;
     Runtime &rt = Runtime::get();
+    svr_hand tracked;
+    if (rt.hand_joints(hand, &tracked)) {
+      hand_summary_from_joints(tracked.joint, s->flFingerCurl, s->flFingerSplay);
+      return VRInputError_None;
+    }
     finger_curls(hand, [&](int id) { return rt.input(hand, id); }, s->flFingerCurl);
     for (float &f : s->flFingerSplay) f = 0.2f;
     return VRInputError_None;
@@ -352,7 +361,8 @@ class Input : public StubIVRInput {
     const std::string &p = slots_[origin - 1].path;
     memset(info, 0, sizeof(*info));
     info->devicePath = origin;
-    info->trackedDeviceIndex = p == "/user/hand/left" ? kLeft : p == "/user/hand/right" ? kRight
+    Runtime &rt = Runtime::get();
+    info->trackedDeviceIndex = p == "/user/hand/left" ? rt.hand_device(0) : p == "/user/hand/right" ? rt.hand_device(1)
                                : p == "/user/head" ? kHmd : k_unTrackedDeviceIndexInvalid;
     return VRInputError_None;
   }
@@ -451,6 +461,11 @@ class Input : public StubIVRInput {
   };
   void bones(int hand, EVRSkeletalMotionRange range, VRBoneTransform_t *out) {
     Runtime &rt = Runtime::get();
+    svr_hand tracked;
+    if (rt.hand_joints(hand, &tracked)) {  // no controller in the hand: both motion ranges are the hand as it is
+      hand_pose_from_joints(hand, tracked.joint, out);
+      return;
+    }
     float raw[5], curl[5];
     const float splay[5] = {0, 0, 0, 0, 0};
     finger_curls(hand, [&](int id) { return rt.input(hand, id); }, raw);
@@ -489,10 +504,10 @@ class Input : public StubIVRInput {
       int hand = skeleton_hand(a);
       if (hand < 0 || (want != 0 && want != 1 + hand)) return VRInputError_None;
       Runtime &rt = Runtime::get();
-      bool conn = rt.device_connected(hand ? kRight : kLeft);
-      d->bActive = conn;
+      vr::TrackedDeviceIndex_t dev = rt.hand_device(hand);
+      d->pose = rt.device_pose_at(dev, t);
+      d->bActive = d->pose.bDeviceIsConnected;
       d->activeOrigin = hand_handle_[hand];
-      d->pose = to_openvr(rt.pose_at(hand ? SVR_DEV_RIGHT_GRIP : SVR_DEV_LEFT_GRIP, t), conn);
       return VRInputError_None;
     }
     if (act->type != "pose") return VRInputError_WrongType;
@@ -500,7 +515,7 @@ class Input : public StubIVRInput {
       if (p.output != slots_[a - 1].path) continue;
       if (want != 0 && want != 1 + p.hand) continue;
       Runtime &rt = Runtime::get();
-      bool conn = rt.device_connected(p.hand ? kRight : kLeft);
+      bool conn = rt.device_connected(rt.hand_device(p.hand));
       int src = p.aim ? (p.hand ? SVR_DEV_RIGHT_AIM : SVR_DEV_LEFT_AIM) : (p.hand ? SVR_DEV_RIGHT_GRIP : SVR_DEV_LEFT_GRIP);
       d->bActive = conn;
       d->activeOrigin = hand_handle_[p.hand];

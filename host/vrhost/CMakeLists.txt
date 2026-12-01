@@ -23,9 +23,9 @@ if(NOT APPLE)
 endif()
 
 include(FetchContent)
-# Header-only dependencies, same versions as WiVRn v26.9 (CMakeLists.txt there). The protocol hash depends on the
+# Header-only dependencies, same versions as WiVRn v26.11 (CMakeLists.txt there). The protocol hash depends on the
 # OpenXR header's array sizes, so the OpenXR-SDK version must match the pinned WiVRn tag.
-FetchContent_Declare(openxr_sdk URL https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-1.1.58.tar.gz
+FetchContent_Declare(openxr_sdk URL https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-1.1.59.tar.gz
 	SOURCE_SUBDIR do-not-add)
 FetchContent_Declare(boost_pfr URL https://github.com/boostorg/pfr/archive/refs/tags/boost-1.89.0.tar.gz
 	SOURCE_SUBDIR do-not-add)
@@ -103,6 +103,7 @@ target_link_options(wivrn-pacer PUBLIC -fexperimental-library)
 add_library(vrhost-core STATIC
 	src/session/clock.cpp
 	src/session/pose_history.cpp
+	src/session/hand_link.cpp
 	src/audio/pcm.cpp
 	src/audio/audio_bridge.cpp
 	src/wivrn/wivrn_session.cpp
@@ -146,7 +147,7 @@ add_custom_command(TARGET steamac-vrhost POST_BUILD
 option(VRHOST_TESTS "Build the tests" ON)
 if(VRHOST_TESTS)
 enable_testing()
-foreach(t protocol annexb pose_history encoder loopback pacer frames_in_flight adaptive_release crypto audio control vd_wire vd_loopback vd_key vd_stream vd_games)
+foreach(t protocol annexb pose_history hands encoder loopback pacer frames_in_flight adaptive_release crypto audio control vd_wire vd_loopback vd_key vd_stream vd_games)
 	add_executable(test_${t} tests/test_${t}.cpp)
 	target_link_libraries(test_${t} PRIVATE vrhost-core)
 	add_test(NAME ${t} COMMAND test_${t})

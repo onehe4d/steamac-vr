@@ -2,6 +2,7 @@
 #include "fake_headset.h"
 #include "pattern/test_pattern.h"
 #include "session/clock.h"
+#include "session/pose_history.h"
 #include "vt_decode.h"
 #include "wivrn/annexb.h"
 
@@ -240,17 +241,25 @@ FakeHeadsetResult run_fake_headset(const FakeHeadsetOptions & o)
 		info.available_refresh_rates = {72, 90};
 		info.settings.preferred_refresh_rate = o.refresh_hz;
 		info.settings.bitrate_bps = 20'000'000;
-		for (int e = 0; e < 2; ++e)
-			info.fov[e] = XrFovf{o.fov[e][0], o.fov[e][1], o.fov[e][2], o.fov[e][3]};
-		info.supported_codecs = {wivrn::video_codec::h265, wivrn::video_codec::h264};
+		// the FOV goes with the tracking (views), as WiVRn v26.11 clients send it
+		info.supported_codecs = {{wivrn::video_codec::h265, false}, {wivrn::video_codec::h264, false}};
 		info.system_name = "fake";
+		info.hand_tracking = o.hands;
+		switch (o.body)
+		{
+			case FakeHeadsetOptions::Body::none: break;
+			case FakeHeadsetOptions::Body::meta: info.body_tracking = fh::body_type::meta; break;
+			case FakeHeadsetOptions::Body::fb: info.body_tracking = fh::body_type::fb; break;
+			case FakeHeadsetOptions::Body::bd: info.body_tracking = fh::body_type::bd; break;
+		}
+		info.settings.enabled_body_parts = o.body_parts; // the user's choice of parts as trackers
 		if (o.speaker_channels)
 			info.speaker = fh::headset_info_packet::audio_description{o.speaker_channels, o.speaker_rate};
 		if (o.mic_channels)
 			info.microphone = fh::headset_info_packet::audio_description{o.mic_channels, o.mic_rate};
 		control.send(std::move(info));
 		if (o.battery_charge >= 0)
-			control.send(fh::battery{.charge = o.battery_charge, .present = true, .charging = true});
+			control.send(fh::battery{.device = wivrn::device_id::HEAD, .charge = o.battery_charge, .charging = true});
 		if (not o.start_app.empty())
 		{
 			control.send(fh::get_application_list{.language = "en"});
@@ -265,6 +274,8 @@ FakeHeadsetResult run_fake_headset(const FakeHeadsetOptions & o)
 		auto last_tracking = std::chrono::steady_clock::now();
 		float t = 0;
 		int input_tick = 0;
+		bool send_hands = false; // the server asked for both hands
+		bool send_body = false;  // the server asked for the body
 
 		std::array<std::map<uint64_t, int64_t>, 2> first_packet; // frame -> headset time of its first shard
 		auto send_feedback = [&](uint8_t idx, uint64_t frame, bool ok) {
@@ -362,10 +373,135 @@ FakeHeadsetResult run_fake_headset(const FakeHeadsetOptions & o)
 						                                    wivrn::from_headset::orientation_tracked |
 						                                    wivrn::from_headset::position_tracked});
 				}
+				std::optional<XrPosef> left_grip;
+				if (o.hands)
+				{
+					tr.interaction_profiles[0] = wivrn::interaction_profile::ext_hand_interaction_ext;
+					tr.interaction_profiles[1] = wivrn::interaction_profile::oculus_touch_controller;
+					left_grip = XrPosef{.orientation = head.orientation, .position = {-0.2f + 0.1f * std::sin(ph), 1.3f, -0.4f}};
+					if (not o.controllers)
+						tr.device_poses.push_back({.pose = *left_grip,
+						                           .device = wivrn::device_id::LEFT_GRIP,
+						                           .flags = wivrn::from_headset::orientation_valid | wivrn::from_headset::position_valid |
+						                                    wivrn::from_headset::orientation_tracked |
+						                                    wivrn::from_headset::position_tracked});
+				}
+				XrTime tracking_time = tr.timestamp;
 				if (stream)
 					stream->send(std::move(tr));
 				else
 					control.send(std::move(tr));
+				if (send_hands)
+				{
+					// the left hand's joints in the tracking space: the grip pose times each joint's grip-relative pose
+					vrhost::Pose grip{.orientation = {left_grip->orientation.x, left_grip->orientation.y, left_grip->orientation.z,
+					                                  left_grip->orientation.w},
+					                  .position = {left_grip->position.x, left_grip->position.y, left_grip->position.z}};
+					std::array<fh::hand_tracking::pose, XR_HAND_JOINT_COUNT_EXT> joints{};
+					for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i)
+					{
+						auto p = fake_hand_joint(i);
+						vrhost::Pose local{.position = p};
+						if (i == 3)
+							local.orientation = {std::sin(float(M_PI) / 4), 0, 0, std::cos(float(M_PI) / 4)};
+						vrhost::Pose w = vrhost::multiply(grip, local);
+						joints[i] = {.position = {w.position[0], w.position[1], w.position[2]},
+						             .orientation = pack(XrQuaternionf{w.orientation[0], w.orientation[1], w.orientation[2], w.orientation[3]}),
+						             .radius = 50,
+						             .flags = wivrn::from_headset::orientation_valid | wivrn::from_headset::position_valid};
+					}
+					fh::hand_tracking left{.production_timestamp = tracking_time, .timestamp = tracking_time, .hand = fh::hand_tracking::left, .joints = joints};
+					// the right hand holds its controller: a v26.11 client sends the skeleton the runtime estimates from it
+					fh::hand_tracking right{.production_timestamp = tracking_time, .timestamp = tracking_time,
+					                        .hand = fh::hand_tracking::right_controller, .joints = joints};
+					for (auto * h: {&left, &right})
+					{
+						if (stream)
+							stream->send(std::move(*h));
+						else
+							control.send(std::move(*h));
+						res.hand_packets++;
+					}
+				}
+				if (send_body)
+				{
+					// the body: the root at (0, 1, 0), the parts at their spots, the rest of the joints at the root (a
+					// test headset does not pretend to have a skeleton)
+					static constexpr uint8_t valid = fh::orientation_valid | fh::position_valid | fh::orientation_tracked |
+					                                 fh::position_tracked;
+					const XrVector3f root{0, 1, 0};
+					auto send = [&](auto && b) {
+						if (stream)
+							stream->send(std::move(b));
+						else
+							control.send(std::move(b));
+						res.body_packets++;
+					};
+					if (o.body == FakeHeadsetOptions::Body::bd)
+					{
+						// Pico: XR_BD_body_tracking, every joint in the tracking space
+						static const int part_joint[8] = {XR_BODY_JOINT_SPINE3_BD, XR_BODY_JOINT_LEFT_ELBOW_BD,
+						                                  XR_BODY_JOINT_RIGHT_ELBOW_BD, XR_BODY_JOINT_PELVIS_BD,
+						                                  XR_BODY_JOINT_LEFT_KNEE_BD, XR_BODY_JOINT_RIGHT_KNEE_BD,
+						                                  XR_BODY_JOINT_LEFT_FOOT_BD, XR_BODY_JOINT_RIGHT_FOOT_BD};
+						fh::bd_body b{};
+						b.production_timestamp = tracking_time;
+						b.timestamp = tracking_time;
+						b.all_tracked = true;
+						for (auto & j: b.joints)
+							j = {.position = root, .orientation = pack(XrQuaternionf{0, 0, 0, 1}), .flags = valid};
+						for (int part = 0; part < 8; ++part)
+						{
+							auto p = fake_body_joint(part);
+							b.joints[part_joint[part]].position = {root.x + p[0], root.y + p[1], root.z + p[2]};
+						}
+						send(std::move(b));
+					}
+					else
+					{
+						// Quest: XR_META_body_tracking_full_body (84 joints) or XR_FB_body_tracking (70), the joints
+						// packed relative to the root
+						static const int part_joint_meta[8] = {
+						        XR_FULL_BODY_JOINT_CHEST_META, XR_FULL_BODY_JOINT_LEFT_ARM_LOWER_META,
+						        XR_FULL_BODY_JOINT_RIGHT_ARM_LOWER_META, XR_FULL_BODY_JOINT_HIPS_META,
+						        XR_FULL_BODY_JOINT_LEFT_LOWER_LEG_META, XR_FULL_BODY_JOINT_RIGHT_LOWER_LEG_META,
+						        XR_FULL_BODY_JOINT_LEFT_FOOT_TRANSVERSE_META, XR_FULL_BODY_JOINT_RIGHT_FOOT_TRANSVERSE_META};
+						static const int part_joint_fb[8] = {XR_BODY_JOINT_CHEST_FB, XR_BODY_JOINT_LEFT_ARM_LOWER_FB,
+						                                     XR_BODY_JOINT_RIGHT_ARM_LOWER_FB, XR_BODY_JOINT_HIPS_FB,
+						                                     -1, -1, -1, -1};
+						fh::meta_body b{};
+						b.production_timestamp = tracking_time;
+						b.timestamp = tracking_time;
+						b.confidence = 1;
+						bool meta = o.body == FakeHeadsetOptions::Body::meta;
+						if (meta)
+							b.joints.emplace<fh::meta_body::meta_joints>();
+						else
+							b.joints.emplace<fh::meta_body::fb_joints>();
+						std::visit(
+						        [&](auto & set) {
+							        using S = std::decay_t<decltype(set)>;
+							        if constexpr (not std::is_same_v<S, std::monostate>)
+							        {
+								        set.root = {.position = root, .orientation = pack(XrQuaternionf{0, 0, 0, 1}), .flags = valid};
+								        for (auto & j: set.joints)
+									        j = {.orientation = pack(XrQuaternionf{0, 0, 0, 1}), .flags = valid};
+								        for (int part = 0; part < 8; ++part)
+								        {
+									        int index = (meta ? part_joint_meta : part_joint_fb)[part];
+									        if (index < 0)
+										        continue;
+									        auto p = fake_body_joint(part);
+									        set.joints[index - 1].position = {int16_t(std::lround(p[0] * 1e4f)),
+									                                          int16_t(std::lround(p[1] * 1e4f)),
+									                                          int16_t(std::lround(p[2] * 1e4f))};
+								        }
+							        }
+						        },
+						        b.joints);
+						send(std::move(b));
+					}
+				}
 				if (o.controllers and ++input_tick % 4 == 0)
 				{
 					// 50 Hz: right trigger ramps 0..1 over 2 s, A pressed for the first half of every second, left stick x sways
@@ -446,7 +582,17 @@ FakeHeadsetResult run_fake_headset(const FakeHeadsetOptions & o)
 			else if (auto * hp = std::get_if<th::haptics>(&pkt))
 				res.haptics.push_back({int(hp->id), int64_t(hp->duration.count()), hp->frequency, hp->amplitude});
 			else if (std::holds_alternative<th::tracking_control>(pkt))
-				res.got_tracking_control = not std::get<th::tracking_control>(pkt).pattern.empty();
+			{
+				auto & pattern = std::get<th::tracking_control>(pkt).pattern;
+				res.got_tracking_control = not pattern.empty();
+				auto asks = [&](wivrn::device_id d) {
+					return std::ranges::any_of(pattern, [d](auto & s) { return s.device == d; });
+				};
+				res.hands_requested = asks(wivrn::device_id::LEFT_HAND) and asks(wivrn::device_id::RIGHT_HAND);
+				send_hands = o.hands and res.hands_requested; // as the WiVRn client: hand trackers for the hands asked for
+				res.body_requested = asks(wivrn::device_id::BODY);
+				send_body = o.body != FakeHeadsetOptions::Body::none and res.body_requested;
+			}
 			else if (auto * s = std::get_if<th::video_stream_data_shard>(&pkt))
 			{
 				res.shards++;

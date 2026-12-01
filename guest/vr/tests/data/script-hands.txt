@@ -1,0 +1,8 @@
+# vr-fakehost script for vr-testapp --hands: the left controller's grip is held, then the controller is put down and
+# the hand is tracked open (frame 30), makes a fist (60), leaves the cameras' view (90); the controller is picked up
+# again at 110. The right controller stays in use throughout.
+5 in L SQUEEZE_VALUE 0.9
+30 hand L open
+60 hand L fist
+90 hand L lost
+110 hand L controller

@@ -26,6 +26,10 @@ struct AudioBridgeStats
 {
 	std::atomic<uint64_t> speaker_frames{0}, speaker_packets{0}, speaker_discarded{0}, mic_frames{0},
 	        mic_dropped{0}, mic_switches{0};
+	// The loudest sample the headset's microphone delivered since the last take_mic_peak(): 0..32768, 0 = silence.
+	// A quiet microphone chain shows up here before the guest's own volume controls can hide it.
+	mutable std::atomic<uint32_t> mic_peak{0};
+	uint32_t take_mic_peak() const { return mic_peak.exchange(0, std::memory_order_acq_rel); }
 };
 
 class AudioBridge final : public SessionListener
@@ -45,6 +49,8 @@ public:
 	void on_disconnected() override;
 	void on_tracking(std::span<const TrackedPose> p) override;
 	void on_input(std::span<const InputValue> v) override;
+	void on_hand_tracking(const HandTracking & h) override;
+	void on_body_tracking(std::span<const BodyTrackerPose> t) override;
 	void on_refresh_rate(float hz) override;
 	void on_microphone(std::span<const int16_t> pcm, ns time) override;
 

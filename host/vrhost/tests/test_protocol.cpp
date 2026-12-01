@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Pins the WiVRn protocol: the hash must match what WiVRn v26.9 clients send (verified against the real client,
-// docs/vr.md). A re-vendor of third_party/wivrn that changes it must update this constant and the docs.
+// Pins the WiVRn protocol: the hash must match what WiVRn v26.11 clients send (the same value upstream v26.11
+// computes with OpenXR-SDK 1.1.59 headers; v26.9 was verified against the real client, docs/vr.md). A re-vendor of third_party/wivrn that changes it must update this constant and the docs.
 #include "check.h"
 #include "protocol_version.h"
 #include "wivrn_packets.h"
@@ -9,9 +9,9 @@
 
 int main()
 {
-	constexpr uint64_t wivrn_v26_9 = 0xfc26e619b7ab80f8ull;
-	CHECK(wivrn::protocol_version == wivrn_v26_9);
-	CHECK(vrhost::WivrnSession::protocol_version() == wivrn_v26_9);
+	constexpr uint64_t wivrn_v26_11 = 0xd1e19df450318e7eull;
+	CHECK(wivrn::protocol_version == wivrn_v26_11);
+	CHECK(vrhost::WivrnSession::protocol_version() == wivrn_v26_11);
 
 	// A first shard with view_info and identity foveation round-trips through WiVRn's serializer.
 	namespace th = wivrn::to_headset;

@@ -24,6 +24,8 @@ enum svr_op {
   SVR_FRAME = 2,  /* svr_frame_req   -> svr_frame_rep: timing + poses + input snapshot */
   SVR_SUBMIT = 3, /* svr_submit_req  -> svr_ack: both eyes of one frame */
   SVR_HAPTIC = 4, /* svr_haptic_req  -> svr_ack */
+  SVR_HANDS = 5,  /* svr_hands_req   -> svr_hands_rep: the newest hand tracking (hosts before it: an error) */
+  SVR_BODY = 6,   /* svr_body_req    -> svr_body_rep: the newest body tracking as SteamVR trackers */
 };
 
 struct svr_hdr {
@@ -162,6 +164,66 @@ struct svr_haptic_req {
   struct svr_hdr h;
   uint32_t hand; /* 0 left, 1 right */
   float duration_s, frequency, amplitude;
+};
+
+/* Optical hand tracking: XR_EXT_hand_tracking joints in XrHandJointEXT order (palm, wrist, thumb metacarpal..tip,
+ * index metacarpal..tip, middle, ring, little), OpenXR joint axes (-Z along the bone toward the fingertip, +Y out of
+ * the back of the hand), relative to the hand's grip pose (SVR_DEV_*_GRIP) at the sample time. Same layout as
+ * vrlink.h struct vrl_hand. */
+#define SVR_HAND_JOINTS 26
+#define SVR_HAND_ACTIVE 1u /* the hand itself, not a controller, is this hand's input now */
+#define SVR_HAND_VALID 2u  /* joint[] holds a tracked sample */
+struct svr_hand_joint {
+  float orientation[4]; /* x, y, z, w */
+  float position[3];    /* metres */
+  float radius;         /* metres */
+};
+struct svr_hand {
+  int64_t time;   /* host clock of the sample */
+  uint32_t flags; /* SVR_HAND_* */
+  uint32_t pad;
+  struct svr_hand_joint joint[SVR_HAND_JOINTS];
+};
+struct svr_hands_req {
+  struct svr_hdr h;
+};
+struct svr_hands_rep {
+  struct svr_hdr h;
+  int64_t host_now;
+  struct svr_hand hand[2]; /* 0 left, 1 right */
+};
+
+/* Body tracking as SteamVR trackers, one per body part (same layout as vrlink.h struct vrl_body): the runtime shows
+ * each as a generic tracker with the part's Vive tracker type, `vive_tracker_waist` and so on. */
+enum svr_body_part {
+  SVR_BODY_CHEST,
+  SVR_BODY_LEFT_ELBOW,
+  SVR_BODY_RIGHT_ELBOW,
+  SVR_BODY_HIPS,
+  SVR_BODY_LEFT_KNEE,
+  SVR_BODY_RIGHT_KNEE,
+  SVR_BODY_LEFT_FOOT,
+  SVR_BODY_RIGHT_FOOT,
+  SVR_BODY_PARTS
+};
+struct svr_body_tracker {
+  uint32_t part;  /* enum svr_body_part */
+  uint32_t flags; /* SVR_POSE_* */
+  float orientation[4];
+  float position[3];
+  float lin_vel[3];
+  float ang_vel[3];
+};
+struct svr_body_req {
+  struct svr_hdr h;
+};
+struct svr_body_rep {
+  struct svr_hdr h;
+  int64_t host_now;
+  int64_t time;   /* host clock of the sample */
+  uint32_t count; /* tracker[j] for j < count */
+  uint32_t pad;
+  struct svr_body_tracker tracker[SVR_BODY_PARTS];
 };
 
 /* The texture description vrclient_x64.dll (Proton patch guest/proton-vrclient) passes as Texture_t.handle with

@@ -116,6 +116,18 @@ void AudioBridge::on_input(std::span<const InputValue> v)
 		next->on_input(v);
 }
 
+void AudioBridge::on_hand_tracking(const HandTracking & h)
+{
+	if (next)
+		next->on_hand_tracking(h);
+}
+
+void AudioBridge::on_body_tracking(std::span<const BodyTrackerPose> t)
+{
+	if (next)
+		next->on_body_tracking(t);
+}
+
 void AudioBridge::on_refresh_rate(float hz)
 {
 	if (next)
@@ -193,6 +205,10 @@ void AudioBridge::on_microphone(std::span<const int16_t> pcm, ns time)
 	thread_local std::vector<int16_t> mono;
 	mono.resize(frames);
 	pcm::remix(pcm.data(), fmt->channels, mono.data(), VRA_MIC_CHANNELS, frames);
+	uint32_t peak = st.mic_peak.load(std::memory_order_relaxed);
+	for (size_t i = 0; i < frames; i++)
+		peak = std::max(peak, uint32_t(std::abs(int(mono[i]))));
+	st.mic_peak.store(peak, std::memory_order_relaxed);
 	size_t n = pcm::ring_write(r->mic, r->mic_data, mono.data(), frames);
 	st.mic_frames += n;
 	st.mic_dropped += frames - n;

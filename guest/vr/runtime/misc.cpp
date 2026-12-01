@@ -59,7 +59,23 @@ class Settings : public StubIVRSettings {
     }
     return unset(e), 0.0f;
   }
-  void GetString(const char *, const char *, char *buf, uint32_t len, EVRSettingsError *e) override {
+  // the body part a tracker serial names ("steamac-body-left_foot" -> SVR_BODY_LEFT_FOOT), -1 if none
+  static int role_of_serial(const std::string &serial) {
+    for (int part = 0; part < SVR_BODY_PARTS; part++)
+      if (serial == body_part_vive_role(part)) return part;
+    return -1;
+  }
+  void GetString(const char *section, const char *key, char *buf, uint32_t len, EVRSettingsError *e) override {
+    // SteamVR keeps every tracker's role here (k_pch_Trackers_Section): "/devices/<tracking system>/<serial>" ->
+    // "TrackerRole_Waist" and so on. An app that maps trackers to body parts by reading the roles finds ours.
+    if (section && key && !strcmp(section, k_pch_Trackers_Section) && !strncmp(key, "/devices/lighthouse/steamac-body-", 33)) {
+      std::string role = body_part_role_hint(role_of_serial(key + 33));
+      if (!role.empty() && buf && len > role.size()) {
+        memcpy(buf, role.c_str(), role.size() + 1);
+        ok(e);
+        return;
+      }
+    }
     if (buf && len) buf[0] = 0;
     unset(e);
   }

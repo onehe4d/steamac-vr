@@ -41,6 +41,17 @@ Pose multiply(const Pose & a, const Pose & b)
 	return r;
 }
 
+Pose inverse(const Pose & a)
+{
+	Pose r;
+	auto q = normalize(a.orientation);
+	r.orientation = {-q[0], -q[1], -q[2], q[3]};
+	auto p = rotate(r.orientation, a.position);
+	for (int i = 0; i < 3; ++i)
+		r.position[i] = -p[i];
+	return r;
+}
+
 std::array<float, 4> slerp(std::array<float, 4> a, std::array<float, 4> b, float t)
 {
 	float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];

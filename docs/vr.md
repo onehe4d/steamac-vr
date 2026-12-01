@@ -1,7 +1,7 @@
 # VR (experimental)
 
 Play a game in VR on a standalone headset streamed from the Mac. The Mac runs `steamac-vrhost`, a WiVRn-compatible
-server; the headset runs the stock **WiVRn v26.9** client (or Virtual Desktop, below). Inside SteamOS, the game talks to this fork's OpenVR runtime
+server; the headset runs the stock **WiVRn v26.11** client (or Virtual Desktop, below). Inside SteamOS, the game talks to this fork's OpenVR runtime
 through a patched Proton `vrclient_x64`, and its eye images go over the DXMT path to the Mac, where they are encoded
 with VideoToolbox and streamed.
 
@@ -16,13 +16,13 @@ verified with a synthetic Quest 3 client in the VM, not yet with the headset.
 |---|---|
 | the DXMT graphics path | VR is available only with Settings > Advanced > Graphics path *DXMT* |
 | the patched FEX and VRChat's launch options | as for flat play: see `fex-eac/README.md` |
-| a headset with the **WiVRn v26.9** client | Meta Quest 3 verified. Quest 2/3S/Pro and Pico use the same client but are untested. Other WiVRn versions cannot connect |
+| a headset with the **WiVRn v26.11** client | Meta Quest 3 verified (with v26.9; v26.11 since 2026-11-29: synthetic client only). Quest 2/3S/Pro and Pico use the same client but are untested. Other WiVRn versions cannot connect |
 | Mac and headset on the same network | allow `steamac-vrhost` in System Settings > Privacy & Security > Local Network when macOS asks |
 | little else running on the Mac | VRChat in VR peaked at about 18 GiB of VM footprint on a 16 GB Mac (8 GiB guest) |
 
 ## Setup
 
-1. Install WiVRn on the headset: `WiVRn-release.apk` from the [v26.9 release](https://github.com/WiVRn/WiVRn/releases/tag/v26.9)
+1. Install WiVRn on the headset: `WiVRn-release.apk` from the [v26.11 release](https://github.com/WiVRn/WiVRn/releases/tag/v26.11) (or the Meta Store version while it is v26.11)
    with `adb install` (developer mode). If the Store version is also installed, turn off its automatic updates: a newer
    client will not connect.
 2. In the launcher, Settings > VR: turn on **VR (experimental)**, then start (or restart) the VM. The launcher starts
@@ -77,6 +77,49 @@ on the headset in the WiVRn app, as in WiVRn; the panel shows them read-only.
 The panel also shows headset connection, battery, codec and encryption. Without a running host it can still list and
 remove paired headsets.
 
+## Hand tracking
+
+Put the controllers down and the headset's own hand tracking takes over, finger by finger: VRChat gets the full
+skeleton through SteamVR Skeletal Input (`VRSkeletalTracking_Full`) and switches to its hand-tracking input (pinch to
+click, finger gestures, hand menu), as with Virtual Desktop or ALVR on Windows. Pick a controller up and it is the
+input again.
+
+* On the headset: Quest *Settings > Movement tracking > Hand and body tracking* on, with automatic switching between
+  hands and controllers; in the WiVRn client's settings, **Hand tracking** on (the default where the headset supports
+  it). The host asks for the hands only when the client says it can track them.
+* `steamac-vrhost.log` shows `headset hand tracking: available` on connect (`not offered by the headset`: the client's
+  setting is off or the headset cannot track hands) and `left hand: tracked hand (no controller)` / `left hand:
+  controller` on each switch; the guest runtime (`STEAMAC_VR_LOG=1`) logs `left hand:
+  tracked hand (skeletal tracking full)`.
+* To see what VRChat receives: Main Menu > Settings > Controls, hands *Accurate* (fingertips must touch when you pinch).
+* The tracked hand is its own SteamVR device (controller type `steamac_hand`), not a controller in disguise, as
+  [VRChat asks of streaming drivers](https://creators.vrchat.com/platforms/pc/steamvr-drivers/); while it is the input,
+  the put-down controller is disconnected and sends no buttons. A hand out of the cameras' view stays the input with
+  no pose until a controller is picked up.
+* Finger shapes are a sample old (unpredicted, one per headset frame); the hand itself moves with the predicted grip pose.
+* WiVRn adapter only: the Virtual Desktop adapter does not forward hands yet.
+* Verified end to end with the synthetic headsets (`loopback`, `vr_e2e`, guest `run_e2e.sh`), not yet with a Quest.
+
+## Full body tracking
+
+VRChat gets the headset's body tracking (Quest 3 inside-out full body, Meta's `XR_META_body_tracking_full_body`) as
+SteamVR trackers, one per body part: chest, hips (VRChat's *waist*), both elbows, both knees and both feet. VRChat
+detects the eight trackers, offers **Calibrate FBT** in the action menu, and its IK follows them.
+
+* On the headset: Quest *Settings > Movement tracking > Body tracking* on (the Quest 3 estimates the body from the
+  headset and controllers; it asks to stand in view for a moment), and in the WiVRn client **Body tracking** on, with
+  the parts you want as trackers checked (all of them by default).
+* `steamac-vrhost.log` shows `headset hand tracking: ..., body tracking: available` on connect and `body tracking: 8
+  trackers` when the body arrives. The guest runtime logs nothing extra; the trackers appear to VRChat as
+  `vive_tracker_waist`, `vive_tracker_left_foot`, ... (the types SteamVR gives role-assigned Vive trackers), and the
+  same roles are served in SteamVR's `trackers` settings section for apps that read them there.
+* The parts are the headset's, not tracked objects: a part the headset loses stops being tracked (the tracker stays
+  connected with an invalid pose, as a SteamVR tracker does), and turning a part off in the WiVRn client removes its
+  tracker.
+* Source support: Meta full body (84 joints, Quest 3), Meta/FB body (70 joints, no knees or feet), and BD body
+  (24 joints). HTC body trackers (Vive Focus runtimes) are not forwarded.
+* WiVRn adapter only, like hand tracking.
+
 ## Headset connect, disconnect and reconnect
 
 - The game can start before the headset connects: it sees a present headset in standby with a Quest 3 view, and
@@ -103,13 +146,13 @@ only.
 - The game, not the link, sets the frame rate: the stream path's own cost stays about 1 ms per frame.
 - Quest 3's default stream size at 90 Hz does not fit the hardware encoder (about 20 ms per eye pair against an 11.1 ms
   budget); 72 Hz at about 1440x1584 per eye does. Set the refresh rate on the headset.
-- WiVRn v26.9 clients only.
+- WiVRn v26.11 clients only (the Store updated to it on 2026-11-28; v26.9 clients no longer connect).
 - Controller render models are not provided (VRChat draws its own hands; only SteamVR-style overlays would show them).
 - One game verified (VRChat). Other OpenVR games are untested.
 
 ## How the host works
 
-* `steamac-vrhost` speaks the **WiVRn v26.9** protocol (hash `fc26e619b7ab80f8`), using WiVRn's own protocol,
+* `steamac-vrhost` speaks the **WiVRn v26.11** protocol (hash `d1e19df450318e7e`; v26.9 until 2026-11-29), using WiVRn's own protocol,
   serialization and socket code, vendored unmodified (`host/vrhost/third_party/wivrn/UPSTREAM.md`).
 * Bonjour advertisement `_wivrn._tcp` on port 9757 with WiVRn's TXT keys (`protocol`, `version`, `cookie`), so the
   headset's server list shows the Mac.
@@ -133,6 +176,9 @@ only.
   changes it while a game runs; `auto` keeps its estimates up to date in every mode, so it holds from the first frame.
 * Timesync (WiVRn's clock regression), `tracking_control`, head/controller pose history with interpolation and bounded
   extrapolation, per-eye poses from the headset's view offsets.
+* Hand tracking: `tracking_control` asks a headset that offers it for both hands' joints (once per frame, unpredicted);
+  `hand_tracking` packets go to the guest as `VRL_HAND`, the 26 XR_EXT_hand_tracking joints relative to the grip pose
+  at their time, with the hand-or-controller switch from the headset's interaction profile (`session/hand_link.h`).
 * VideoToolbox **HEVC** (H.264 fallback), hardware encoder required, low-latency rate control, no frame reordering,
   infinite GOP, BT.709 full range. Annex-B with VPS/SPS/PPS before every IDR, IDR on request and on reported loss
   (WiVRn's IDR state machine), IDR frames on TCP like WiVRn's encoders, 1400-byte shards with `view_info` on the first
@@ -164,16 +210,18 @@ build/vrhost/steamac-vrhost --selftest-encoder          # headless VideoToolbox 
 
 | test | checks |
 |---|---|
-| `protocol` | the vendored tree hashes to the pinned WiVRn v26.9 value; a first shard with `view_info` round-trips |
+| `protocol` | the vendored tree hashes to the pinned WiVRn v26.11 value; a first shard with `view_info` round-trips |
 | `annexb` | length-prefixed → Annex-B, malformed input, start-code splitting, HEVC NAL types |
 | `pose_history` | interpolation, angular/linear extrapolation and its 100 ms bound, pose composition |
+| `hands` | hand tracking onto the link: joints relative to the grip pose, no joints without a tracked sample or a grip pose, the hand/controller switch (a seen hand takes over, stays out of view, a controller takes back) |
+| `loopback` (body) | body tracking: a headset announcing Meta full body is asked for it (`BODY` in `tracking_control`), its 84-joint body reaches the listener as eight body parts at the joints' positions |
 | `encoder` | hardware + low-latency session, VPS/SPS/PPS only before IDRs, IDR on request, decode back (VideoToolbox) to the same frame number; HEVC and H.264 |
 | `pacer` | WiVRn's pacer with synthetic feedback (headset clock 5 s ahead): learns decode time + margin and blit-to-display, phase-locks display times to the headset vsync grid, ignores stale feedback |
 | `frames_in_flight` | the frame clock's hold: N in flight held until the copy, released at once when allowed, never while the game renders nothing, bounded in time; `auto`: no hold without an estimate, held to the predicted release time, released early when a frame comes back early, bounded |
 | `adaptive_release` | `auto` against a simulated D3D11 game under DXMT's one-frame bound and VdSession's pacer, next to 0 and 1: GPU-bound (with jitter, a heavier CPU share, CPU hitches, 120 Hz, a GPU -> CPU -> GPU load change) at the frame rate of 0 and the latency of 1, and the fixed policies each failing one of the two; CPU-bound and light loads no worse than 0 |
 | `crypto` | both peers derive the same AES keys (X448 + PBKDF2), SMP accepts the right PIN and rejects a wrong one, key PEM round trip, paired-headset store (replace, remove, mode 0600) |
 | `self_contained` | `otool -L steamac-vrhost` lists only `/usr/lib` and `/System` libraries |
-| `loopback` | the full server against a test headset that follows the WiVRn client's connection sequence over loopback: handshake, stream description, tracking control, timesync, UDP shards, decode of 60+ frames per eye with matching frame numbers, poses 64 mm apart, display time in the headset clock, a lost frame → new IDR → decoding resumes, wrong protocol refused; pacing: with synthetic headset feedback (8 ms decode, 72 Hz vsync at a 3.3 ms phase) the announced display times land on the headset's vsync grid; encryption: PIN pairing then encrypted stream (lost frame + IDR included), reconnect of the paired headset without PIN, wrong PIN refused and not stored, pairing disabled refuses an unknown headset |
+| `loopback` | the full server against a test headset that follows the WiVRn client's connection sequence over loopback: handshake, stream description, tracking control, timesync, UDP shards, decode of 60+ frames per eye with matching frame numbers, poses 64 mm apart, display time in the headset clock, a lost frame → new IDR → decoding resumes, wrong protocol refused; pacing: with synthetic headset feedback (8 ms decode, 72 Hz vsync at a 3.3 ms phase) the announced display times land on the headset's vsync grid; encryption: PIN pairing then encrypted stream (lost frame + IDR included), reconnect of the paired headset without PIN, wrong PIN refused and not stored, pairing disabled refuses an unknown headset; hand tracking: a headset that offers it is asked for both hands, its joints reach the listener (left hand on hand interaction, right on a controller) and come out grip-relative as measured |
 | `vr_release_e2e` | (needs `VRHOST_DXMT_DIR`) the whole path with a GPU-bound producer that behaves like a D3D11 game in the guest (30 ms GPU frame, DXMT's one-frame bound), limit off then switched to `auto` on the running pipeline: `auto` detects the GPU-bound game and lowers pose-to-decode latency without fewer frames (M2: 0.74-0.91 of the latency of 0, 23-30 fps against 21-22) |
 
 Encoder self-test on an M2 MacBook Air (16 GB, macOS 27), 2 eyes encoded concurrently, measured while a steamac VM was
@@ -198,7 +246,7 @@ stream size is the headset's request; `--size WxH` overrides it.
 
 ## Testing with a headset
 
-The client must be **WiVRn v26.9** exactly: WiVRn refuses any other protocol version (the headset greys the server
+The client must be **WiVRn v26.11** exactly: WiVRn refuses any other protocol version (the headset greys the server
 out). Mac and headset on the same LAN; allow `steamac-vrhost` in System Settings → Privacy & Security → Local Network
 when macOS asks.
 
@@ -212,11 +260,11 @@ The first connection of a headset asks for the 6-digit PIN printed by the host (
 accepts new headsets when one is already paired).
 
 * **Meta Quest 2/3/3S/Pro, Pico 4/Neo 3:** install `WiVRn-release.apk` from the
-  [v26.9 release](https://github.com/WiVRn/WiVRn/releases/tag/v26.9) with `adb install` (developer mode), and turn off
+  [v26.11 release](https://github.com/WiVRn/WiVRn/releases/tag/v26.11) with `adb install` (developer mode), and turn off
   automatic updates for WiVRn if you also have the Store version: a newer client will not connect. Start WiVRn on the
   headset; the Mac appears in its server list (or add it by IP, port 9757).
-* **Steam Frame:** WiVRn's Linux client runs on the Frame (Linux arm64). There is no prebuilt client in the v26.9
-  release, so build the client from the `v26.9` tag (`-DWIVRN_BUILD_CLIENT=ON -DWIVRN_BUILD_SERVER=OFF`), on the Frame
+* **Steam Frame:** WiVRn's Linux client runs on the Frame (Linux arm64). There is no prebuilt client in the v26.11
+  release, so build the client from the `v26.11` tag (`-DWIVRN_BUILD_CLIENT=ON -DWIVRN_BUILD_SERVER=OFF`), on the Frame
   or in an arm64 Linux build environment, and connect to the Mac by IP.
 
 What to check: the pattern appears; the red marker stays at the same place in the room while you turn your head; the
