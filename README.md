@@ -172,6 +172,7 @@ whose peak needs more than the VM and the Mac have (see *Limits*).
 | [docs/eac-how-it-works.md](docs/eac-how-it-works.md) | the EAC chain and why the FEX swap is needed |
 | [docs/eac-performance.md](docs/eac-performance.md) | measurements and limits |
 | [docs/vr.md](docs/vr.md) | VR with a Quest 3 over WiVRn or Virtual Desktop (experimental): setup, pairing, options, limits |
+| [docs/macos-pico-guide.md](docs/macos-pico-guide.md) | **Pico 4 + full body tracking: a plain-language setup guide** ([中文](docs/macos-pico-guide.zh.md)) |
 | [fex-eac/README.md](fex-eac/README.md) | patched FEX setup and launch options |
 | [docs/upstream/README.md](docs/upstream/README.md) | upstream steamac's documentation (Apache-2.0, © FX GAMES FZ LLC) |
 

@@ -141,6 +141,7 @@ EAC 在 SteamOS 内由 Valve 的 FEX 模拟器运行。本分支打过补丁的 
 | [docs/eac-how-it-works.md](docs/eac-how-it-works.md) | EAC 链路，以及为何要替换 FEX（英文） |
 | [docs/eac-performance.md](docs/eac-performance.md) | 测量与限制（英文） |
 | [fex-eac/README.md](fex-eac/README.md) | 打过补丁的 FEX 的安装与启动选项 |
+| [docs/macos-pico-guide.zh.md](docs/macos-pico-guide.zh.md) | **Pico 4 + 全身追踪：面向普通用户的上手指南**（[English](docs/macos-pico-guide.md)） |
 | [docs/upstream/README.zh.md](docs/upstream/README.zh.md) | 上游 steamac 的文档（Apache-2.0，© FX GAMES FZ LLC） |
 
 ## 许可与归属
